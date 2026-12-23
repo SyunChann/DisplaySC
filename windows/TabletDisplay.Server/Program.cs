@@ -45,7 +45,14 @@ internal sealed class Options
     }
 }
 
-internal sealed record DisplayInfo(int Index, IDXGIAdapter1 Adapter, IDXGIOutput1 Output, string Name, int Width, int Height);
+internal sealed record DisplayInfo(int Index, IDXGIAdapter1 Adapter, IDXGIOutput1 Output, string Name,
+    int Width, int Height, int Left, int Top)
+{
+    // 데스크톱 좌표 원점(0,0)에 있는 디스플레이가 주 모니터다.
+    public bool IsPrimary => Left == 0 && Top == 0;
+    public string Describe() =>
+        $"[{Index}] {Name} {Width}x{Height} 위치({Left},{Top}){(IsPrimary ? " [주 모니터]" : " [보조 모니터]")}";
+}
 
 internal static class Program
 {
@@ -89,7 +96,8 @@ internal static class Program
         var displays = EnumerateDisplays();
         ServerLog.Info("== 디스플레이 목록 ==");
         foreach (var d in displays)
-            ServerLog.Info($"  [{d.Index}] {d.Name}  {d.Width}x{d.Height}");
+            ServerLog.Info($"  {d.Describe()}");
+        ServerLog.Info("보조 모니터로 쓰려면 [주 모니터]가 아닌 번호를 --display로 지정하세요. 예: --display 1");
         if (opt.ListOnly) return 0;
         if (opt.DisplayIndex < 0 || opt.DisplayIndex >= displays.Count)
         {
@@ -100,7 +108,9 @@ internal static class Program
         var display = displays[opt.DisplayIndex];
         int outW = opt.Width > 0 ? opt.Width & ~1 : display.Width & ~1;
         int outH = opt.Height > 0 ? opt.Height & ~1 : display.Height & ~1;
-        ServerLog.Info($"선택: [{display.Index}] {display.Name} -> 전송 {outW}x{outH} @{opt.Fps}fps(목표), 비트레이트 {opt.BitrateMbps}Mbps");
+        ServerLog.Info($"선택된 디스플레이: {display.Describe()} -> 전송 {outW}x{outH} @{opt.Fps}fps(목표), 비트레이트 {opt.BitrateMbps}Mbps");
+        if (display.IsPrimary && displays.Count > 1)
+            ServerLog.Warn("주 모니터를 캡처 중이라 태블릿에는 복제 화면이 보입니다. 보조 모니터를 보내려면 --display에 다른 번호를 지정하세요.");
 
         var listener = new TcpListener(IPAddress.Any, opt.Port);
         listener.Start();
@@ -153,7 +163,7 @@ internal static class Program
                 var output1 = output.QueryInterface<IDXGIOutput1>();
                 output.Dispose();
                 list.Add(new DisplayInfo(index++, adapter, output1,
-                    desc.DeviceName, r.Right - r.Left, r.Bottom - r.Top));
+                    desc.DeviceName, r.Right - r.Left, r.Bottom - r.Top, r.Left, r.Top));
             }
         }
         return list;
@@ -161,7 +171,7 @@ internal static class Program
 
     private static async Task StreamToClientAsync(TcpClient client, DisplayInfo display, int outW, int outH, Options opt, CancellationToken ct)
     {
-        ServerLog.Info($"세션 시작: 캡처 [{display.Index}] {display.Name} {display.Width}x{display.Height} -> {outW}x{outH} @{opt.Fps}fps");
+        ServerLog.Info($"세션 시작: 캡처 {display.Describe()} -> {outW}x{outH} @{opt.Fps}fps");
         using var capture = new DesktopCapture(display);
         ServerLog.Info("DXGI 캡처 초기화 완료");
         using var encoder = new H264Encoder(outW, outH, opt.Fps, opt.BitrateMbps * 1_000_000);
@@ -302,6 +312,11 @@ internal sealed class DesktopCapture : IDisposable
     private ID3D11Texture2D? _staging;
     private bool _mapped;
     private bool _frameHeld;
+    // DXGI는 커서를 캡처 이미지에 넣지 않고 별도 메타데이터로 준다. 모양/위치를 보관해 프레임에 합성한다.
+    private byte[]? _cursorShape;
+    private OutduplPointerShapeInfo _cursorInfo;
+    private int _cursorX, _cursorY;
+    private bool _cursorVisible;
 
     public DesktopCapture(DisplayInfo display)
     {
@@ -325,7 +340,7 @@ internal sealed class DesktopCapture : IDisposable
     public bool TryCaptureBgra(out IntPtr data, out int stride, out int width, out int height, int timeoutMs)
     {
         data = IntPtr.Zero; stride = 0; width = 0; height = 0;
-        var hr = _duplication.AcquireNextFrame((uint)timeoutMs, out _, out IDXGIResource resource);
+        var hr = _duplication.AcquireNextFrame((uint)timeoutMs, out OutduplFrameInfo frameInfo, out IDXGIResource resource);
         if (hr.Failure)
         {
             resource?.Dispose();
@@ -336,6 +351,7 @@ internal sealed class DesktopCapture : IDisposable
         _frameHeld = true;
         try
         {
+        UpdateCursor(frameInfo);
         using var texture = resource.QueryInterface<ID3D11Texture2D>();
         resource.Dispose();
         var desc = texture.Description;
@@ -353,6 +369,7 @@ internal sealed class DesktopCapture : IDisposable
         _context.CopyResource(_staging, texture);
         var mapped = _context.Map(_staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
         _mapped = true;
+        CompositeCursor(mapped.DataPointer, (int)mapped.RowPitch, (int)desc.Width, (int)desc.Height);
         data = mapped.DataPointer;
         stride = (int)mapped.RowPitch;
         width = (int)desc.Width;
@@ -363,6 +380,109 @@ internal sealed class DesktopCapture : IDisposable
         {
             ReleaseMapped();
             throw;
+        }
+    }
+
+
+    private void UpdateCursor(OutduplFrameInfo frameInfo)
+    {
+        if (frameInfo.LastMouseUpdateTime != 0)
+        {
+            _cursorX = frameInfo.PointerPosition.Position.X;
+            _cursorY = frameInfo.PointerPosition.Position.Y;
+            _cursorVisible = frameInfo.PointerPosition.Visible;
+        }
+        if (frameInfo.PointerShapeBufferSize == 0) return;
+        var buffer = new byte[frameInfo.PointerShapeBufferSize];
+        var handle = GCHandle.Alloc(buffer, GCHandleType.Pinned);
+        try
+        {
+            var hr = _duplication.GetFramePointerShape((uint)buffer.Length, handle.AddrOfPinnedObject(),
+                out uint required, out OutduplPointerShapeInfo info);
+            if (hr.Success)
+            {
+                _cursorShape = buffer;
+                _cursorInfo = info;
+            }
+            else if (required > buffer.Length)
+            {
+                // 필요한 크기가 더 크면 그 크기로 한 번 재시도
+                buffer = new byte[required];
+                handle.Free();
+                handle = GCHandle.Alloc(buffer, GCHandleType.Pinned);
+                hr = _duplication.GetFramePointerShape((uint)buffer.Length, handle.AddrOfPinnedObject(),
+                    out _, out info);
+                if (hr.Success) { _cursorShape = buffer; _cursorInfo = info; }
+            }
+        }
+        catch { /* 커서 모양 실패는 화면 전송을 막지 않는다 */ }
+        finally { if (handle.IsAllocated) handle.Free(); }
+    }
+
+    // 커서 모양을 BGRA 프레임에 합성한다. 타입: 1=Monochrome(AND/XOR 1bpp), 2=Color(BGRA), 4=MaskedColor
+    private unsafe void CompositeCursor(IntPtr data, int stride, int width, int height)
+    {
+        if (!_cursorVisible || _cursorShape == null || data == IntPtr.Zero) return;
+        int cw = (int)_cursorInfo.Width;
+        int ch = (int)_cursorInfo.Height;
+        int pitch = (int)_cursorInfo.Pitch;
+        if (cw <= 0 || ch <= 0 || pitch <= 0) return;
+        byte* dst = (byte*)data;
+        fixed (byte* shape = _cursorShape)
+        {
+            int type = (int)_cursorInfo.Type;
+            if (type == 1)
+            {
+                int rows = ch / 2; // 위쪽 절반 AND 마스크, 아래쪽 절반 XOR 마스크
+                for (int y = 0; y < rows; y++)
+                {
+                    int dy = _cursorY + y;
+                    if (dy < 0 || dy >= height) continue;
+                    for (int x = 0; x < cw; x++)
+                    {
+                        int dx = _cursorX + x;
+                        if (dx < 0 || dx >= width) continue;
+                        int byteIdx = x / 8;
+                        int bit = 0x80 >> (x % 8);
+                        bool andBit = (shape[y * pitch + byteIdx] & bit) != 0;
+                        bool xorBit = (shape[(y + rows) * pitch + byteIdx] & bit) != 0;
+                        byte* px = dst + dy * stride + dx * 4;
+                        if (!andBit && !xorBit) { px[0] = px[1] = px[2] = 0; }        // 검정
+                        else if (!andBit && xorBit) { px[0] = px[1] = px[2] = 255; } // 흰색
+                        else if (andBit && xorBit) { px[0] ^= 255; px[1] ^= 255; px[2] ^= 255; } // 반전
+                        // andBit && !xorBit: 투명
+                    }
+                }
+            }
+            else // Color / MaskedColor: BGRA
+            {
+                for (int y = 0; y < ch; y++)
+                {
+                    int dy = _cursorY + y;
+                    if (dy < 0 || dy >= height) continue;
+                    byte* srow = shape + y * pitch;
+                    for (int x = 0; x < cw; x++)
+                    {
+                        int dx = _cursorX + x;
+                        if (dx < 0 || dx >= width) continue;
+                        byte* sp = srow + x * 4;
+                        byte* px = dst + dy * stride + dx * 4;
+                        int a = sp[3];
+                        if (type == 4 && a == 255)
+                        {
+                            // MaskedColor: 알파 0xFF면 XOR
+                            px[0] ^= sp[0]; px[1] ^= sp[1]; px[2] ^= sp[2];
+                        }
+                        else if (a > 0)
+                        {
+                            // 알파 합성 (프리멀티플라이드 가정 없이 일반 블렌딩)
+                            px[0] = (byte)((sp[0] * a + px[0] * (255 - a)) / 255);
+                            px[1] = (byte)((sp[1] * a + px[1] * (255 - a)) / 255);
+                            px[2] = (byte)((sp[2] * a + px[2] * (255 - a)) / 255);
+                        }
+                    }
+                }
+            }
         }
     }
 

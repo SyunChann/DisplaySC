@@ -324,10 +324,16 @@ internal sealed class H264Encoder : IDisposable
         }
     }
 
+    private int _unexpectedOutputCount;
+
     private void DrainOutput(List<(byte[], bool)> result)
     {
-        while (true)
+        // 비동기 MFT(NVENC)는 출력이 준비되지 않았을 때 ProcessOutput을 부르면
+        // MF_E_TRANSFORM_NEED_MORE_INPUT이 아니라 E_UNEXPECTED(0x8000FFFF)를 돌려준다.
+        // HaveOutput 이벤트를 받은 횟수만큼만 호출해 정상 흐름에서 경고를 만들지 않는다.
+        while (_events == null || _haveOutput > 0)
         {
+            if (_events != null) _haveOutput--;
             IMFSample? allocated = null;
             var outBuf = new OutputDataBuffer { StreamID = 0 };
             if (!_providesSamples)
@@ -358,10 +364,18 @@ internal sealed class H264Encoder : IDisposable
                 allocated?.Dispose();
                 if (hr == ResultCode.TransformNeedMoreInput) return;
                 if (hr == ResultCode.TransformStreamChange) { HandleStreamChange(); continue; }
+                if (_events != null && hr.Code == unchecked((int)0x8000FFFF))
+                {
+                    // 출력 없음 상태의 E_UNEXPECTED는 정상 흐름으로 보고 경고하지 않는다.
+                    // 이벤트 카운터가 어긋난 경우를 대비해 남은 카운터도 비운다.
+                    _haveOutput = 0;
+                    if (++_unexpectedOutputCount == 1)
+                        ServerLog.Info("인코더 출력 없음(E_UNEXPECTED)은 정상 흐름으로 처리해 이후 경고를 생략합니다.");
+                    return;
+                }
                 ServerLog.Warn($"ProcessOutput 실패: {hr}");
                 return;
             }
-            if (_haveOutput > 0) _haveOutput--;
             var outSample = outBuf.Sample;
             if (outSample == null) { allocated?.Dispose(); return; }
             try
