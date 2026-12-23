@@ -1,5 +1,6 @@
 // Media Foundation H.264 인코더 MFT 래퍼.
-// 하드웨어 인코더(NVENC 등)를 먼저 찾고, 없으면 소프트웨어 인코더로 폴백하며 그 사실을 Description에 명시한다.
+// 하드웨어 인코더(NVENC 등) 후보를 하나씩 실제로 설정까지 시도하고, 실패하면 다음 후보,
+// 최종적으로 소프트웨어 인코더로 폴백한다. 비동기 MFT(NVENC 등)는 잠금 해제 + 이벤트 펌프로 처리한다.
 using System.Runtime.InteropServices;
 using Vortice;
 using Vortice.MediaFoundation;
@@ -7,59 +8,68 @@ using Vortice.MediaFoundation;
 internal sealed class H264Encoder : IDisposable
 {
     private readonly IMFTransform _transform;
+    private readonly IMFMediaEventGenerator? _events; // 비동기 MFT일 때만
+    private readonly bool _providesSamples;
+    private readonly int _outputBufferSize;
     private readonly int _width, _height;
+    private byte[]? _sequenceHeader; // SPS/PPS (Annex B), IDR에 없을 때 앞에 붙인다
+    private int _needInput;
+    private int _haveOutput;
+    private bool _disposed;
+
     public string Description { get; }
 
-    private static readonly Guid MftFriendlyName = new("314ffbae-5b41-4c95-9c19-4e7d586face3");
     private const uint MftEnumFlagHardware = 0x00000004;
     private const uint MftEnumFlagSortAndFilter = 0x00000040;
     private const uint MftEnumFlagSyncMft = 0x00000001;
     private const uint MftEnumFlagAsyncMft = 0x00000002;
+    private const int MfEventFlagNoWait = 0x00000001;
 
     public H264Encoder(int width, int height, int fps, int bitrate)
     {
+        if (width < 2 || height < 2 || (width & 1) != 0 || (height & 1) != 0)
+            throw new ArgumentException($"인코더 해상도는 짝수여야 합니다: {width}x{height}");
         _width = width; _height = height;
         MediaFactory.MFStartup();
+        try
+        {
+            var nv12 = VideoFormatGuids.FromFourCC(new FourCC("NV12"));
+            var h264 = VideoFormatGuids.FromFourCC(new FourCC("H264"));
+            var inputInfo = new RegisterTypeInfo { GuidMajorType = MediaTypeGuids.Video, GuidSubtype = nv12 };
+            var outputInfo = new RegisterTypeInfo { GuidMajorType = MediaTypeGuids.Video, GuidSubtype = h264 };
 
-        var nv12 = VideoFormatGuids.FromFourCC(new FourCC("NV12"));
-        var h264 = VideoFormatGuids.FromFourCC(new FourCC("H264"));
-        var inputInfo = new RegisterTypeInfo { GuidMajorType = MediaTypeGuids.Video, GuidSubtype = nv12 };
-        var outputInfo = new RegisterTypeInfo { GuidMajorType = MediaTypeGuids.Video, GuidSubtype = h264 };
+            var failures = new List<string>();
+            var created =
+                TryCreateAndConfigure(MftEnumFlagHardware | MftEnumFlagSortAndFilter, inputInfo, outputInfo,
+                    hardware: true, width, height, fps, bitrate, nv12, h264, failures)
+                ?? TryCreateAndConfigure(MftEnumFlagSyncMft | MftEnumFlagAsyncMft | MftEnumFlagSortAndFilter, inputInfo, outputInfo,
+                    hardware: false, width, height, fps, bitrate, nv12, h264, failures)
+                ?? throw new InvalidOperationException(
+                    "사용 가능한 H.264 인코더 MFT가 없습니다. 후보별 실패: " + string.Join(" | ", failures));
 
-        // 1순위: 하드웨어 (NVENC 등), 2순위: 소프트웨어 폴백
-        (_transform, Description) =
-            TryCreate(MftEnumFlagHardware | MftEnumFlagSortAndFilter, inputInfo, outputInfo, hardware: true)
-            ?? TryCreate(MftEnumFlagSyncMft | MftEnumFlagAsyncMft | MftEnumFlagSortAndFilter, inputInfo, outputInfo, hardware: false)
-            ?? throw new InvalidOperationException("H.264 인코더 MFT를 찾지 못했습니다. Media Foundation 코덱 팩/그래픽 드라이버를 확인하세요.");
-
-        // 출력 타입 먼저, 그다음 입력 타입 (인코더 MFT 권장 순서)
-        var outType = MediaFactory.MFCreateMediaType();
-        outType.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
-        outType.Set(MediaTypeAttributeKeys.Subtype, h264);
-        outType.Set(MediaTypeAttributeKeys.AvgBitrate, (uint)bitrate);
-        outType.Set(MediaTypeAttributeKeys.FrameSize, Pack2(width, height));
-        outType.Set(MediaTypeAttributeKeys.FrameRate, Pack2(fps, 1));
-        outType.Set(MediaTypeAttributeKeys.PixelAspectRatio, Pack2(1, 1));
-        outType.Set(MediaTypeAttributeKeys.InterlaceMode, (uint)VideoInterlaceMode.Progressive);
-        _transform.SetOutputType(0, outType, 0);
-
-        var inType = MediaFactory.MFCreateMediaType();
-        inType.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
-        inType.Set(MediaTypeAttributeKeys.Subtype, nv12);
-        inType.Set(MediaTypeAttributeKeys.FrameSize, Pack2(width, height));
-        inType.Set(MediaTypeAttributeKeys.FrameRate, Pack2(fps, 1));
-        inType.Set(MediaTypeAttributeKeys.PixelAspectRatio, Pack2(1, 1));
-        inType.Set(MediaTypeAttributeKeys.InterlaceMode, (uint)VideoInterlaceMode.Progressive);
-        inType.Set(MediaTypeAttributeKeys.DefaultStride, (uint)width);
-        _transform.SetInputType(0, inType, 0);
-
-        _transform.ProcessMessage(TMessageType.MessageNotifyBeginStreaming, UIntPtr.Zero);
-        _transform.ProcessMessage(TMessageType.MessageNotifyStartOfStream, UIntPtr.Zero);
+            _transform = created.Transform;
+            _events = created.Events;
+            _providesSamples = created.ProvidesSamples;
+            _outputBufferSize = created.OutputBufferSize;
+            _sequenceHeader = created.SequenceHeader;
+            Description = created.Description;
+            ServerLog.Info($"인코더 선택: {Description}, 출력 샘플 제공={_providesSamples}, " +
+                           $"버퍼={_outputBufferSize}, SPS/PPS 헤더={(_sequenceHeader?.Length ?? 0)}바이트");
+        }
+        catch
+        {
+            MediaFactory.MFShutdown();
+            throw;
+        }
     }
+
+    private sealed record Created(IMFTransform Transform, IMFMediaEventGenerator? Events,
+        bool ProvidesSamples, int OutputBufferSize, byte[]? SequenceHeader, string Description);
 
     private static ulong Pack2(int a, int b) => ((ulong)(uint)a << 32) | (uint)b;
 
-    private static (IMFTransform, string)? TryCreate(uint flags, RegisterTypeInfo input, RegisterTypeInfo output, bool hardware)
+    private static Created? TryCreateAndConfigure(uint flags, RegisterTypeInfo input, RegisterTypeInfo output,
+        bool hardware, int width, int height, int fps, int bitrate, Guid nv12, Guid h264, List<string> failures)
     {
         IntPtr activatesPtr; uint count;
         try
@@ -67,82 +77,360 @@ internal sealed class H264Encoder : IDisposable
             MediaFactory.MFTEnumEx(TransformCategoryGuids.VideoEncoder, flags, input, output,
                 out activatesPtr, out count);
         }
-        catch { return null; }
-        if (count == 0) return null;
+        catch (Exception ex)
+        {
+            failures.Add($"{(hardware ? "하드웨어" : "소프트웨어")} 열거 실패: {ex.Message}");
+            return null;
+        }
+        if (count == 0)
+        {
+            failures.Add($"{(hardware ? "하드웨어" : "소프트웨어")} 후보 없음");
+            return null;
+        }
+        ServerLog.Info($"인코더 후보 {(hardware ? "하드웨어" : "소프트웨어")} {count}개 발견");
         try
         {
             for (int i = 0; i < count; i++)
             {
                 IntPtr p = Marshal.ReadIntPtr(activatesPtr, i * IntPtr.Size);
-                var activate = new IMFActivate(p);
+                // IMFActivate 래퍼가 포인터 소유권을 가지므로 Dispose가 곧 Release다.
+                // 여기서 Marshal.Release를 또 하면 이중 해제로 네이티브 크래시가 난다. (기존 버그)
+                using var activate = new IMFActivate(p);
                 string name = "(이름 없음)";
-                try { name = activate.GetAllocatedString(MftFriendlyName); } catch { /* 이름 없어도 진행 */ }
+                try { name = activate.GetAllocatedString(TransformAttributeKeys.MftFriendlyNameAttribute) ?? name; }
+                catch { /* 이름 없어도 진행 */ }
+
                 IMFTransform? transform = null;
-                try { activate.ActivateObject<IMFTransform>(typeof(IMFTransform).GUID, out transform); } catch { }
-                activate.Dispose();
-                if (transform != null)
+                try
                 {
-                    string kind = hardware ? "하드웨어" : "소프트웨어(폴백: CPU 부하 큼, 고fps 어려움)";
-                    return (transform, $"{name} [{kind}]");
+                    activate.ActivateObject<IMFTransform>(typeof(IMFTransform).GUID, out transform);
+                    if (transform == null) throw new InvalidOperationException("ActivateObject 결과 없음");
+                    var created = Configure(transform, name, hardware, width, height, fps, bitrate, nv12, h264);
+                    transform = null; // 소유권 이전
+                    return created;
+                }
+                catch (Exception ex)
+                {
+                    ServerLog.Warn($"인코더 후보 제외: {name} - {ex.GetType().Name}: {ex.Message}");
+                    failures.Add($"{name}: {ex.Message}");
+                    transform?.Dispose();
                 }
             }
             return null;
         }
         finally
         {
-            for (int i = 0; i < count; i++)
-                Marshal.Release(Marshal.ReadIntPtr(activatesPtr, i * IntPtr.Size));
             Marshal.FreeCoTaskMem(activatesPtr);
         }
+    }
+
+    private static Created Configure(IMFTransform transform, string name, bool hardware,
+        int width, int height, int fps, int bitrate, Guid nv12, Guid h264)
+    {
+        // 비동기 MFT(NVENC 등)는 잠금을 풀지 않으면 ProcessInput이 MF_E_TRANSFORM_ASYNC_LOCKED로 실패한다.
+        IMFMediaEventGenerator? events = null;
+        bool isAsync = false;
+        try
+        {
+            using var attrs = transform.Attributes;
+            if (attrs != null && attrs.GetUInt32(TransformAttributeKeys.TransformAsync, out uint asyncVal).Success && asyncVal != 0)
+            {
+                isAsync = true;
+                attrs.Set(TransformAttributeKeys.TransformAsyncUnlock, 1u);
+            }
+        }
+        catch (Exception ex) { ServerLog.Warn($"인코더 속성 확인 실패({name}): {ex.Message}"); }
+        if (isAsync)
+        {
+            events = transform.QueryInterface<IMFMediaEventGenerator>();
+            ServerLog.Info($"비동기 인코더 잠금 해제: {name}");
+        }
+
+        // 출력 타입 먼저, 그다음 입력 타입 (인코더 MFT 권장 순서)
+        using (var outType = MediaFactory.MFCreateMediaType())
+        {
+            outType.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
+            outType.Set(MediaTypeAttributeKeys.Subtype, h264);
+            outType.Set(MediaTypeAttributeKeys.AvgBitrate, (uint)bitrate);
+            outType.Set(MediaTypeAttributeKeys.FrameSize, Pack2(width, height));
+            outType.Set(MediaTypeAttributeKeys.FrameRate, Pack2(fps, 1));
+            outType.Set(MediaTypeAttributeKeys.PixelAspectRatio, Pack2(1, 1));
+            outType.Set(MediaTypeAttributeKeys.InterlaceMode, (uint)VideoInterlaceMode.Progressive);
+            transform.SetOutputType(0, outType, 0);
+        }
+        using (var inType = MediaFactory.MFCreateMediaType())
+        {
+            inType.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
+            inType.Set(MediaTypeAttributeKeys.Subtype, nv12);
+            inType.Set(MediaTypeAttributeKeys.FrameSize, Pack2(width, height));
+            inType.Set(MediaTypeAttributeKeys.FrameRate, Pack2(fps, 1));
+            inType.Set(MediaTypeAttributeKeys.PixelAspectRatio, Pack2(1, 1));
+            inType.Set(MediaTypeAttributeKeys.InterlaceMode, (uint)VideoInterlaceMode.Progressive);
+            inType.Set(MediaTypeAttributeKeys.DefaultStride, (uint)width);
+            inType.Set(MediaTypeAttributeKeys.SampleSize, (uint)(width * height * 3 / 2));
+            transform.SetInputType(0, inType, 0);
+        }
+
+        var info = transform.GetOutputStreamInfo(0);
+        bool provides = (info.Flags & (int)OutputStreamInfoFlags.OutputStreamProvidesSamples) != 0;
+        int bufSize = Math.Max((int)info.Size, width * height);
+
+        byte[]? sequenceHeader = TryReadSequenceHeader(transform);
+
+        transform.ProcessMessage(TMessageType.MessageNotifyBeginStreaming, UIntPtr.Zero);
+        transform.ProcessMessage(TMessageType.MessageNotifyStartOfStream, UIntPtr.Zero);
+
+        string kind = hardware ? "하드웨어" : "소프트웨어(폴백: CPU 부하 큼, 고fps 어려움)";
+        return new Created(transform, events, provides, bufSize, sequenceHeader,
+            $"{name} [{kind}{(isAsync ? ", 비동기" : "")}]");
+    }
+
+    // 출력 타입의 MF_MT_MPEG_SEQUENCE_HEADER에서 SPS/PPS를 Annex B로 정규화해 보관.
+    // 일부 인코더는 첫 IDR에 SPS/PPS를 넣지 않아 클라이언트 디코더가 시작하지 못한다.
+    private static byte[]? TryReadSequenceHeader(IMFTransform transform)
+    {
+        try
+        {
+            using var current = transform.GetOutputCurrentType(0);
+            if (current == null) return null;
+            byte[] blob = current.GetAllocatedBlob(MediaTypeAttributeKeys.MpegSequenceHeader).ToArray();
+            if (blob == null || blob.Length == 0) return null;
+            return NormalizeSequenceHeader(blob);
+        }
+        catch (Exception ex)
+        {
+            ServerLog.Warn($"SPS/PPS 헤더 읽기 실패(첫 IDR에 포함되길 기대): {ex.Message}");
+            return null;
+        }
+    }
+
+    private static byte[]? NormalizeSequenceHeader(byte[] blob)
+    {
+        // 이미 Annex B(00 00 00 01 / 00 00 01)면 그대로
+        if (blob.Length >= 4 && blob[0] == 0 && blob[1] == 0 && (blob[2] == 1 || (blob[2] == 0 && blob[3] == 1)))
+            return blob;
+        // avcC 형식: [버전][프로파일3][길이크기][SPS개수][SPS길이2+SPS][PPS개수][PPS길이2+PPS]
+        try
+        {
+            if (blob.Length < 7 || blob[0] != 1) return null;
+            int pos = 5;
+            int spsCount = blob[pos++] & 0x1F;
+            using var ms = new MemoryStream();
+            for (int i = 0; i < spsCount; i++)
+            {
+                int len = (blob[pos] << 8) | blob[pos + 1]; pos += 2;
+                ms.Write(new byte[] { 0, 0, 0, 1 }); ms.Write(blob, pos, len); pos += len;
+            }
+            int ppsCount = blob[pos++];
+            for (int i = 0; i < ppsCount; i++)
+            {
+                int len = (blob[pos] << 8) | blob[pos + 1]; pos += 2;
+                ms.Write(new byte[] { 0, 0, 0, 1 }); ms.Write(blob, pos, len); pos += len;
+            }
+            return ms.Length > 0 ? ms.ToArray() : null;
+        }
+        catch { return null; }
     }
 
     /// <summary>NV12 프레임 1장을 넣고, 나온 H.264 패킷(Annex B)들을 반환한다. 패킷이 없을 수도 있다(인코더 지연).</summary>
     public List<(byte[] Data, bool KeyFrame)> Encode(byte[] nv12, long ptsUs, int fps)
     {
-        var sample = MediaFactory.MFCreateSample();
-        var buffer = MediaFactory.MFCreateMemoryBuffer(nv12.Length);
+        int expected = _width * _height * 3 / 2;
+        if (nv12.Length != expected)
+            throw new ArgumentException($"NV12 버퍼 크기 불일치: {nv12.Length} != {expected} ({_width}x{_height})");
+
+        var result = new List<(byte[], bool)>();
+        if (_events != null)
+        {
+            PumpEvents();
+            DrainOutput(result);
+            // 인코더가 입력을 받을 준비가 될 때까지 짧게 대기 (무한 대기 금지)
+            var deadline = DateTime.UtcNow.AddMilliseconds(500);
+            while (_needInput <= 0 && DateTime.UtcNow < deadline)
+            {
+                Thread.Sleep(1);
+                PumpEvents();
+                DrainOutput(result);
+            }
+            if (_needInput <= 0)
+            {
+                ServerLog.Warn("인코더가 입력을 받지 않아 프레임 1장 건너뜀");
+                return result;
+            }
+            _needInput--;
+        }
+
+        using var sample = MediaFactory.MFCreateSample();
+        using var buffer = MediaFactory.MFCreateMemoryBuffer(nv12.Length);
         buffer.Lock(out IntPtr ptr, out _, out _);
-        Marshal.Copy(nv12, 0, ptr, nv12.Length);
-        buffer.Unlock();
+        try { Marshal.Copy(nv12, 0, ptr, nv12.Length); }
+        finally { buffer.Unlock(); }
         buffer.CurrentLength = nv12.Length;
         sample.AddBuffer(buffer);
         sample.SampleTime = ptsUs * 10;              // 100ns 단위
-        sample.SampleDuration = 10_000_000 / fps;
-        _transform.ProcessInput(0, sample, 0);
-        sample.Dispose();
-        buffer.Dispose();
+        sample.SampleDuration = 10_000_000 / Math.Max(1, fps);
 
-        var result = new List<(byte[], bool)>();
-        while (true)
+        try
         {
-            var outBuf = new OutputDataBuffer { StreamID = 0 };
-            var hr = _transform.ProcessOutput(ProcessOutputFlags.None, 1, ref outBuf, out _);
-            if (hr.Failure) break; // MF_E_TRANSFORM_NEED_MORE_INPUT 등
-            if (outBuf.Sample == null) break;
-            using var outSample = outBuf.Sample;
-            using var contiguous = outSample.ConvertToContiguousBuffer();
-            contiguous.Lock(out IntPtr p, out _, out int len);
-            var data = new byte[len];
-            Marshal.Copy(p, data, 0, len);
-            contiguous.Unlock();
-            bool key = ContainsIdr(data);
-            result.Add((data, key));
+            _transform.ProcessInput(0, sample, 0);
+        }
+        catch (Exception ex) when (_events == null && IsNotAccepting(ex))
+        {
+            // 동기 MFT가 가득 참: 출력을 비우고 한 번만 재시도
+            DrainOutput(result);
+            _transform.ProcessInput(0, sample, 0);
+        }
+
+        if (_events != null)
+        {
+            var deadline = DateTime.UtcNow.AddMilliseconds(100);
+            while (DateTime.UtcNow < deadline)
+            {
+                PumpEvents();
+                if (_haveOutput > 0) { DrainOutput(result); break; }
+                Thread.Sleep(1);
+            }
+            PumpEvents();
+            DrainOutput(result);
+        }
+        else
+        {
+            DrainOutput(result);
         }
         return result;
     }
 
-    // Annex B NAL 타입 5(IDR) 포함 여부
-    private static bool ContainsIdr(byte[] data)
+    private static bool IsNotAccepting(Exception ex) =>
+        ex.Message.Contains("NOTACCEPTING", StringComparison.OrdinalIgnoreCase) ||
+        ex.Message.Contains("0xC00D36B5", StringComparison.OrdinalIgnoreCase); // MF_E_NOTACCEPTING
+
+    private void PumpEvents()
     {
-        for (int i = 0; i + 4 < data.Length; i++)
+        if (_events == null) return;
+        while (true)
+        {
+            IMFMediaEvent? ev;
+            try { ev = _events.GetEvent(MfEventFlagNoWait); }
+            catch { return; } // MF_E_NO_EVENTS_AVAILABLE 등
+            if (ev == null) return;
+            using (ev)
+            {
+                var type = ev.EventType;
+                if (type == MediaEventTypes.TransformNeedInput) _needInput++;
+                else if (type == MediaEventTypes.TransformHaveOutput) _haveOutput++;
+                else if (type == MediaEventTypes.Error)
+                    ServerLog.Warn($"인코더 오류 이벤트: {ev.Status}");
+            }
+        }
+    }
+
+    private void DrainOutput(List<(byte[], bool)> result)
+    {
+        while (true)
+        {
+            IMFSample? allocated = null;
+            var outBuf = new OutputDataBuffer { StreamID = 0 };
+            if (!_providesSamples)
+            {
+                // MFT가 샘플을 제공하지 않으면 호출자가 버퍼를 할당해 넘겨야 한다.
+                allocated = MediaFactory.MFCreateSample();
+                var buf = MediaFactory.MFCreateMemoryBuffer(_outputBufferSize);
+                allocated.AddBuffer(buf);
+                buf.Dispose();
+                outBuf.Sample = allocated;
+            }
+            SharpGen.Runtime.Result hr;
+            try
+            {
+                hr = _transform.ProcessOutput(ProcessOutputFlags.None, 1, ref outBuf, out _);
+            }
+            catch (Exception ex)
+            {
+                allocated?.Dispose();
+                outBuf.Events?.Dispose();
+                if (IsNeedMoreInput(ex)) return;
+                if (IsStreamChange(ex)) { HandleStreamChange(); continue; }
+                throw;
+            }
+            outBuf.Events?.Dispose();
+            if (hr.Failure)
+            {
+                allocated?.Dispose();
+                if (hr == ResultCode.TransformNeedMoreInput) return;
+                if (hr == ResultCode.TransformStreamChange) { HandleStreamChange(); continue; }
+                ServerLog.Warn($"ProcessOutput 실패: {hr}");
+                return;
+            }
+            if (_haveOutput > 0) _haveOutput--;
+            var outSample = outBuf.Sample;
+            if (outSample == null) { allocated?.Dispose(); return; }
+            try
+            {
+                using var contiguous = outSample.ConvertToContiguousBuffer();
+                contiguous.Lock(out IntPtr p, out _, out int len);
+                byte[] data;
+                try
+                {
+                    data = new byte[len];
+                    if (len > 0) Marshal.Copy(p, data, 0, len);
+                }
+                finally { contiguous.Unlock(); }
+                if (data.Length == 0) continue;
+                bool key = ContainsNalType(data, 5);
+                try
+                {
+                    if (outSample.GetUInt32(SampleAttributeKeys.CleanPoint, out uint clean).Success && clean != 0)
+                        key = true;
+                }
+                catch { /* 속성 없으면 IDR 판정만 사용 */ }
+                if (key && _sequenceHeader != null && !ContainsNalType(data, 7))
+                {
+                    var merged = new byte[_sequenceHeader.Length + data.Length];
+                    _sequenceHeader.CopyTo(merged, 0);
+                    data.CopyTo(merged, _sequenceHeader.Length);
+                    data = merged;
+                }
+                result.Add((data, key));
+            }
+            finally
+            {
+                outSample.Dispose();
+                if (!ReferenceEquals(allocated, outSample)) allocated?.Dispose();
+            }
+        }
+    }
+
+    private void HandleStreamChange()
+    {
+        ServerLog.Warn("인코더 출력 형식 변경 감지, 새 형식 적용");
+        using var type = _transform.GetOutputAvailableType(0, 0);
+        if (type != null)
+        {
+            _transform.SetOutputType(0, type, 0);
+            _sequenceHeader = TryReadSequenceHeader(_transform) ?? _sequenceHeader;
+        }
+    }
+
+    private static bool IsNeedMoreInput(Exception ex) =>
+        ex.Message.Contains("NEED_MORE_INPUT", StringComparison.OrdinalIgnoreCase) ||
+        ex.Message.Contains("0xC00D6D72", StringComparison.OrdinalIgnoreCase); // MF_E_TRANSFORM_NEED_MORE_INPUT
+
+    private static bool IsStreamChange(Exception ex) =>
+        ex.Message.Contains("STREAM_CHANGE", StringComparison.OrdinalIgnoreCase) ||
+        ex.Message.Contains("0xC00D6D61", StringComparison.OrdinalIgnoreCase); // MF_E_TRANSFORM_STREAM_CHANGE
+
+    // Annex B NAL 타입 포함 여부 (5=IDR, 7=SPS)
+    private static bool ContainsNalType(byte[] data, int nalType)
+    {
+        for (int i = 0; i + 3 < data.Length; i++)
         {
             if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1)
             {
-                if ((data[i + 3] & 0x1F) == 5) return true;
+                if ((data[i + 3] & 0x1F) == nalType) return true;
             }
-            else if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1)
+            else if (i + 4 < data.Length && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1)
             {
-                if ((data[i + 4] & 0x1F) == 5) return true;
+                if ((data[i + 4] & 0x1F) == nalType) return true;
             }
         }
         return false;
@@ -150,7 +438,11 @@ internal sealed class H264Encoder : IDisposable
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
         try { _transform.ProcessMessage(TMessageType.MessageNotifyEndOfStream, UIntPtr.Zero); } catch { }
+        try { _transform.ProcessMessage(TMessageType.MessageNotifyEndStreaming, UIntPtr.Zero); } catch { }
+        _events?.Dispose();
         _transform.Dispose();
         MediaFactory.MFShutdown();
     }

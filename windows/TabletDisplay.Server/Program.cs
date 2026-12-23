@@ -52,28 +52,59 @@ internal static class Program
     private static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            ServerLog.Error($"처리되지 않은 예외: {e.ExceptionObject}");
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            ServerLog.Exception("관찰되지 않은 작업 예외", e.Exception);
+            e.SetObserved();
+        };
+        ServerLog.Info($"TabletDisplay.Server 시작 (인자: {string.Join(' ', args)}), 로그: {ServerLog.FilePath}");
+        try
+        {
+            return await RunAsync(args);
+        }
+        catch (Exception ex)
+        {
+            ServerLog.Exception("치명적 오류로 종료", ex);
+            PauseBeforeExit();
+            return 1;
+        }
+    }
+
+    // 더블클릭/cmd 실행 시 오류를 읽을 수 있게 창을 바로 닫지 않는다.
+    private static void PauseBeforeExit()
+    {
+        if (Console.IsInputRedirected) return;
+        Console.WriteLine("오류가 발생했습니다. 위 내용과 server.log를 확인하세요. Enter를 누르면 종료합니다.");
+        try { Console.ReadLine(); } catch { }
+    }
+
+    private static async Task<int> RunAsync(string[] args)
+    {
         Options opt;
         try { opt = Options.Parse(args); }
-        catch (Exception ex) { Console.Error.WriteLine($"[오류] {ex.Message}"); return 2; }
+        catch (Exception ex) { ServerLog.Error($"옵션 오류: {ex.Message}"); PauseBeforeExit(); return 2; }
 
         var displays = EnumerateDisplays();
-        Console.WriteLine("== 디스플레이 목록 ==");
+        ServerLog.Info("== 디스플레이 목록 ==");
         foreach (var d in displays)
-            Console.WriteLine($"  [{d.Index}] {d.Name}  {d.Width}x{d.Height}");
+            ServerLog.Info($"  [{d.Index}] {d.Name}  {d.Width}x{d.Height}");
         if (opt.ListOnly) return 0;
         if (opt.DisplayIndex < 0 || opt.DisplayIndex >= displays.Count)
         {
-            Console.Error.WriteLine($"[오류] --display {opt.DisplayIndex} 없음. 위 목록에서 고르세요. 가상 모니터를 켰다면 그 번호를 지정하세요.");
+            ServerLog.Error($"--display {opt.DisplayIndex} 없음. 위 목록에서 고르세요. 가상 모니터를 켰다면 그 번호를 지정하세요.");
+            PauseBeforeExit();
             return 2;
         }
         var display = displays[opt.DisplayIndex];
         int outW = opt.Width > 0 ? opt.Width & ~1 : display.Width & ~1;
         int outH = opt.Height > 0 ? opt.Height & ~1 : display.Height & ~1;
-        Console.WriteLine($"선택: [{display.Index}] {display.Name} -> 전송 {outW}x{outH} @{opt.Fps}fps(목표), 비트레이트 {opt.BitrateMbps}Mbps");
+        ServerLog.Info($"선택: [{display.Index}] {display.Name} -> 전송 {outW}x{outH} @{opt.Fps}fps(목표), 비트레이트 {opt.BitrateMbps}Mbps");
 
         var listener = new TcpListener(IPAddress.Any, opt.Port);
         listener.Start();
-        Console.WriteLine($"TCP {opt.Port} 대기 중. 태블릿 앱에서 이 PC의 IP를 입력하세요. (종료: Ctrl+C)");
+        ServerLog.Info($"TCP {opt.Port} 대기 중. 태블릿 앱에서 이 PC의 IP를 입력하세요. (종료: Ctrl+C)");
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 
@@ -82,12 +113,27 @@ internal static class Program
             TcpClient client;
             try { client = await listener.AcceptTcpClientAsync(cts.Token); }
             catch (OperationCanceledException) { break; }
-            client.NoDelay = true;
-            Console.WriteLine($"클라이언트 연결: {client.Client.RemoteEndPoint}");
-            try { await StreamToClientAsync(client, display, outW, outH, opt, cts.Token); }
-            catch (Exception ex) { Console.Error.WriteLine($"[세션 종료] {ex.Message}"); }
-            client.Dispose();
-            Console.WriteLine("다음 연결 대기 중...");
+            catch (Exception ex)
+            {
+                ServerLog.Exception("연결 수락 실패, 계속 대기", ex);
+                await Task.Delay(500, cts.Token).ContinueWith(_ => { });
+                continue;
+            }
+            try
+            {
+                client.NoDelay = true;
+                ServerLog.Info($"클라이언트 연결: {client.Client.RemoteEndPoint}");
+                await StreamToClientAsync(client, display, outW, outH, opt, cts.Token);
+                ServerLog.Info("세션 정상 종료");
+            }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested) { client.Dispose(); break; }
+            catch (Exception ex)
+            {
+                // 세션 오류로 프로세스를 죽이지 않는다. 전체 스택을 로그에 남기고 다음 연결을 기다린다.
+                ServerLog.Exception("세션 종료(오류)", ex);
+            }
+            finally { client.Dispose(); }
+            if (!cts.IsCancellationRequested) ServerLog.Info("다음 연결 대기 중...");
         }
         listener.Stop();
         return 0;
@@ -104,7 +150,9 @@ internal static class Program
             {
                 var desc = output.Description;
                 var r = desc.DesktopCoordinates;
-                list.Add(new DisplayInfo(index++, adapter, output.QueryInterface<IDXGIOutput1>(),
+                var output1 = output.QueryInterface<IDXGIOutput1>();
+                output.Dispose();
+                list.Add(new DisplayInfo(index++, adapter, output1,
                     desc.DeviceName, r.Right - r.Left, r.Bottom - r.Top));
             }
         }
@@ -113,9 +161,11 @@ internal static class Program
 
     private static async Task StreamToClientAsync(TcpClient client, DisplayInfo display, int outW, int outH, Options opt, CancellationToken ct)
     {
+        ServerLog.Info($"세션 시작: 캡처 [{display.Index}] {display.Name} {display.Width}x{display.Height} -> {outW}x{outH} @{opt.Fps}fps");
         using var capture = new DesktopCapture(display);
+        ServerLog.Info("DXGI 캡처 초기화 완료");
         using var encoder = new H264Encoder(outW, outH, opt.Fps, opt.BitrateMbps * 1_000_000);
-        Console.WriteLine($"인코더: {encoder.Description}");
+        ServerLog.Info($"인코더: {encoder.Description}");
         var stream = client.GetStream();
 
         // 핸드셰이크 헤더 (docs/PROTOCOL.md)
@@ -134,7 +184,7 @@ internal static class Program
         long startTick = nextTick;
         long frameIndex = 0;
         var stats = new Stats();
-        var nv12 = new byte[outW * outH * 3 / 2];
+        var nv12 = new byte[checked(outW * outH * 3 / 2)];
 
         while (!ct.IsCancellationRequested)
         {
@@ -148,11 +198,14 @@ internal static class Program
             nextTick = Math.Max(nextTick + frameIntervalTicks, Stopwatch.GetTimestamp());
 
             var capSw = Stopwatch.StartNew();
-            bool got = capture.TryCaptureBgra(out IntPtr bgra, out int stride, timeoutMs: 100);
+            bool got = capture.TryCaptureBgra(out IntPtr bgra, out int stride, out int capW, out int capH, timeoutMs: 100);
             if (!got) continue; // 화면 변화 없음: 이전 프레임 유지 (클라이언트가 마지막 화면 표시)
             stats.Captured++;
-            unsafe { BgraToNv12((byte*)bgra, stride, display.Width, display.Height, nv12, outW, outH); }
-            capture.ReleaseMapped();
+            try
+            {
+                unsafe { BgraToNv12((byte*)bgra, stride, capW, capH, nv12, outW, outH); }
+            }
+            finally { capture.ReleaseMapped(); }
             capSw.Stop();
 
             var encSw = Stopwatch.StartNew();
@@ -181,6 +234,13 @@ internal static class Program
     // BGRA(캡처) -> NV12(인코더 입력), BT.601 limited range. 해상도가 다르면 최근접 샘플링.
     private static unsafe void BgraToNv12(byte* src, int stride, int sw, int sh, byte[] dst, int dw, int dh)
     {
+        if (src == null) throw new ArgumentException("캡처 포인터가 null입니다.");
+        if (sw <= 0 || sh <= 0 || dw < 2 || dh < 2 || (dw & 1) != 0 || (dh & 1) != 0)
+            throw new ArgumentException($"변환 해상도 오류: 캡처 {sw}x{sh} -> 출력 {dw}x{dh}");
+        if (stride < sw * 4)
+            throw new ArgumentException($"캡처 stride 오류: {stride} < {sw * 4}");
+        if (dst.Length != checked(dw * dh * 3 / 2))
+            throw new ArgumentException($"NV12 버퍼 크기 오류: {dst.Length} != {dw * dh * 3 / 2}");
         fixed (byte* d = dst)
         {
             byte* yPlane = d;
@@ -226,7 +286,7 @@ internal static class Program
             double mbps = (BytesSent - _lastBytes) * 8 / sec / 1_000_000.0;
             long encN = EncodeCount - _lastEncodeCount;
             double encMs = encN > 0 ? (EncodeMsTotal - _lastEncodeMs) / encN : 0;
-            Console.WriteLine($"[실측] 캡처 {capFps:F1}fps, 전송 {sentFps:F1}fps, 인코딩 평균 {encMs:F2}ms, 전송 {mbps:F1}Mbps (최근 캡처+변환 {lastCaptureMs:F2}ms)");
+            ServerLog.Info($"[실측] 캡처 {capFps:F1}fps, 전송 {sentFps:F1}fps, 인코딩 평균 {encMs:F2}ms, 전송 {mbps:F1}Mbps (최근 캡처+변환 {lastCaptureMs:F2}ms)");
             _lastReport = now; _lastCaptured = Captured; _lastSent = FramesSent;
             _lastBytes = BytesSent; _lastEncodeCount = EncodeCount; _lastEncodeMs = EncodeMsTotal;
         }
@@ -249,15 +309,33 @@ internal sealed class DesktopCapture : IDisposable
             DeviceCreationFlags.BgraSupport, new[] { FeatureLevel.Level_11_0 },
             out _device, out _context);
         if (hr.Failure) throw new InvalidOperationException($"D3D11 디바이스 생성 실패: {hr}");
-        _duplication = display.Output.DuplicateOutput(_device);
+        try
+        {
+            _duplication = display.Output.DuplicateOutput(_device);
+        }
+        catch (Exception ex)
+        {
+            _context.Dispose();
+            _device.Dispose();
+            throw new InvalidOperationException(
+                $"DXGI DuplicateOutput 실패(디스플레이 {display.Name}). 가상 모니터 드라이버 상태/다른 캡처 프로그램 점유를 확인하세요: {ex.Message}", ex);
+        }
     }
 
-    public bool TryCaptureBgra(out IntPtr data, out int stride, int timeoutMs)
+    public bool TryCaptureBgra(out IntPtr data, out int stride, out int width, out int height, int timeoutMs)
     {
-        data = IntPtr.Zero; stride = 0;
+        data = IntPtr.Zero; stride = 0; width = 0; height = 0;
         var hr = _duplication.AcquireNextFrame((uint)timeoutMs, out _, out IDXGIResource resource);
-        if (hr.Failure) return false; // 타임아웃(변화 없음) 또는 액세스 손실
+        if (hr.Failure)
+        {
+            resource?.Dispose();
+            // DXGI_ERROR_WAIT_TIMEOUT(0x887A0027)은 변화 없음. 그 외(액세스 손실 등)는 세션 오류로 올려 재연결하게 한다.
+            if (hr.Code == unchecked((int)0x887A0027)) return false;
+            throw new InvalidOperationException($"DXGI AcquireNextFrame 실패: {hr}");
+        }
         _frameHeld = true;
+        try
+        {
         using var texture = resource.QueryInterface<ID3D11Texture2D>();
         resource.Dispose();
         var desc = texture.Description;
@@ -277,7 +355,15 @@ internal sealed class DesktopCapture : IDisposable
         _mapped = true;
         data = mapped.DataPointer;
         stride = (int)mapped.RowPitch;
+        width = (int)desc.Width;
+        height = (int)desc.Height;
         return true;
+        }
+        catch
+        {
+            ReleaseMapped();
+            throw;
+        }
     }
 
     public void ReleaseMapped()
