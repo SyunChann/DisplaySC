@@ -51,3 +51,10 @@ TabletDisplay 본체(Windows 관리 프로그램, Android 동반 앱)는 이 저
 
 > 이 문서는 법률 자문이 아닙니다. 재배포·상업 이용 전 각 프로젝트의
 > 원본 라이선스 전문을 확인하세요.
+
+## 자체 구현 전환 이후 (2026-12-23)
+
+- Vortice.Direct3D11 / Vortice.DXGI / Vortice.MediaFoundation (MIT License)
+  - Windows 서버의 DXGI/Media Foundation COM 바인딩으로 사용. NuGet 패키지로 참조.
+- Sunshine/Moonlight/Virtual Display Driver 연동 코드는 참고용으로만 남아 있으며,
+  자체 서버/클라이언트 경로에서는 사용하지 않는다.

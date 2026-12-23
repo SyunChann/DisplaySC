@@ -1,0 +1,72 @@
+; TabletDisplay 가상 디스플레이 드라이버 INF (IddCx, UMDF2)
+; 본인 PC 전용. 테스트 서명 모드에서만 설치 가능 (driver/README.md 참고).
+[Version]
+Signature="$WINDOWS NT$"
+Class=Display
+ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+Provider=%ManufacturerName%
+DriverVer=12/23/2026,0.1.0.0
+CatalogFile=TabletDisplayDriver.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir=13
+
+[SourceDisksNames]
+1=%DiskName%,,,""
+
+[SourceDisksFiles]
+TabletDisplayDriver.dll=1
+
+[Manufacturer]
+%ManufacturerName%=Standard,NTamd64.10.0...17763
+
+[Standard.NTamd64.10.0...17763]
+%DeviceName%=TabletDisplay_Install, Root\TabletDisplayDriver
+
+[TabletDisplay_Install.NT]
+CopyFiles=TabletDisplay_CopyFiles
+
+[TabletDisplay_CopyFiles]
+TabletDisplayDriver.dll
+
+[TabletDisplay_Install.NT.HW]
+AddReg=TabletDisplay_AddReg
+
+[TabletDisplay_AddReg]
+HKR,,"UpperFilters",0x00010000,"IndirectKmd"
+
+[TabletDisplay_Install.NT.Services]
+AddService=WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+AddService=TabletDisplayDriver,,TabletDisplay_ServiceInstall
+
+[WUDFRD_ServiceInstall]
+DisplayName="Windows Driver Foundation - User-mode Driver Framework Reflector"
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\WUDFRd.sys
+
+[TabletDisplay_ServiceInstall]
+DisplayName="TabletDisplay Virtual Display Driver"
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\TabletDisplayDriver.dll
+LoadOrderGroup="Base"
+
+[TabletDisplay_Install.NT.Wdf]
+UmdfService=TabletDisplayDriver,TabletDisplay_UmdfService
+UmdfServiceOrder=TabletDisplayDriver
+UmdfKernelModeClientPolicy=AllowKernelModeClients
+UmdfDirectHardwareAccess=AllowDirectHardwareAccess
+
+[TabletDisplay_UmdfService]
+UmdfLibraryVersion=2.15.0
+ServiceBinary=%13%\TabletDisplayDriver.dll
+IddCxVersion=1.4
+
+[Strings]
+ManufacturerName="TabletDisplay"
+DiskName="TabletDisplay Driver Disk"
+DeviceName="TabletDisplay Virtual Monitor"

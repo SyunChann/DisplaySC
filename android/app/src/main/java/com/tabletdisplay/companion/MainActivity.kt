@@ -1,230 +1,190 @@
 package com.tabletdisplay.companion
 
 import android.app.Activity
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
-import android.net.Uri
-import android.net.wifi.WifiManager
+import android.content.Context
+import android.graphics.Color
+import android.media.MediaCodec
+import android.media.MediaFormat
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.view.ViewGroup
+import android.view.Gravity
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
+import java.io.DataInputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.concurrent.thread
 
 /**
- * TabletDisplay 안드로이드 동반 앱 (MVP).
- *
- * 실제 화면 스트리밍 디코딩은 이 앱이 하지 않는다. 별도로 설치되는
- * Moonlight(com.limelight, GPL-3.0)가 담당하며, 이 앱은
- *  - Moonlight 설치 확인 및 실행 인텐트
- *  - PC(Sunshine) 연결 가능 여부 확인(TCP 47989 접속 시도, 실측)
- *  - 기기 디스플레이 주사율·Wi-Fi 링크 속도 등 실측 통계 표시
- *  - 권장 설정 안내
- * 만 제공한다. 가짜 FPS/지연 수치는 표시하지 않는다.
+ * TabletDisplay 자체 클라이언트.
+ * PC 서버(TabletDisplay.Server)에서 TCP로 H.264(Annex B)를 받아 MediaCodec으로 디코딩해 전체화면 표시한다.
+ * 외부 스트리밍 앱을 사용하지 않는다. 프로토콜: docs/PROTOCOL.md
  */
-class MainActivity : Activity() {
-
-    private lateinit var statusText: TextView
-    private lateinit var statsText: TextView
+class MainActivity : Activity(), SurfaceHolder.Callback {
+    private lateinit var surfaceView: SurfaceView
+    private lateinit var statsView: TextView
+    private lateinit var connectPanel: LinearLayout
     private lateinit var ipInput: EditText
-    private val handler = Handler(Looper.getMainLooper())
-    private var statsRunning = false
+    private lateinit var statusView: TextView
+    @Volatile private var running = false
+    @Volatile private var surfaceReady = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        val root = LinearLayout(this).apply {
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        surfaceView = SurfaceView(this)
+        surfaceView.holder.addCallback(this)
+        root.addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
+
+        statsView = TextView(this).apply {
+            setTextColor(Color.WHITE); textSize = 13f
+            setBackgroundColor(0x66000000)
+            setPadding(16, 8, 16, 8)
+            visibility = View.GONE
+        }
+        root.addView(statsView, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
+
+        val prefs = getSharedPreferences("tabletdisplay", Context.MODE_PRIVATE)
+        ipInput = EditText(this).apply {
+            hint = "PC IP (예: 192.168.0.10)"
+            setText(prefs.getString("pc_ip", ""))
+            setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
+        }
+        statusView = TextView(this).apply { setTextColor(Color.LTGRAY) }
+        val connectBtn = Button(this).apply {
+            text = "연결"
+            setOnClickListener {
+                val ip = ipInput.text.toString().trim()
+                if (ip.isEmpty()) { statusView.text = "PC IP를 입력하세요."; return@setOnClickListener }
+                prefs.edit().putString("pc_ip", ip).apply()
+                startStreaming(ip)
+            }
+        }
+        connectPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 48, 48, 48)
+            addView(TextView(this@MainActivity).apply {
+                text = "TabletDisplay"; textSize = 24f; setTextColor(Color.WHITE)
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "PC에서 TabletDisplay.Server를 실행한 뒤 IP를 입력하세요.\nUSB 테더링이면 테더링 어댑터의 IP를 입력하세요."
+                setTextColor(Color.LTGRAY)
+            })
+            addView(ipInput)
+            addView(connectBtn)
+            addView(statusView)
         }
-
-        root.addView(TextView(this).apply {
-            text = "TabletDisplay"
-            textSize = 28f
-        })
-        root.addView(TextView(this).apply {
-            text = "태블릿 확장 모니터 동반 앱\n스트리밍은 Moonlight 앱이 담당합니다."
-            textSize = 16f
-            setPadding(0, 8, 0, 24)
-        })
-
-        statusText = TextView(this).apply { textSize = 16f }
-        root.addView(statusText)
-
-        root.addView(Button(this).apply {
-            text = "Moonlight 실행"
-            setOnClickListener { launchMoonlight() }
-        })
-        root.addView(Button(this).apply {
-            text = "Moonlight 설치 (Play 스토어)"
-            setOnClickListener { openPlayStore() }
-        })
-
-        root.addView(TextView(this).apply {
-            text = "\nPC IP 주소 (Sunshine 실행 중인 PC)"
-            textSize = 16f
-        })
-        ipInput = EditText(this).apply {
-            hint = "예: 192.168.0.10"
-            inputType = android.text.InputType.TYPE_CLASS_TEXT
-        }
-        root.addView(ipInput)
-        root.addView(Button(this).apply {
-            text = "Sunshine 연결 확인 (TCP 47989)"
-            setOnClickListener { checkSunshine() }
-        })
-
-        root.addView(TextView(this).apply {
-            text = "\n권장 설정 (샤오신 패드 프로 12.7 2025 기준)\n" +
-                "· 해상도 2944×1840, FPS 최대 144 (Moonlight 설정에서 선택)\n" +
-                "· 코덱 HEVC, 비트레이트 60~80Mbps (Wi-Fi 6 이상 권장)\n" +
-                "· USB 사용 시: USB 테더링을 켜고 PC IP로 연결 (adb reverse는 UDP 불가)\n" +
-                "· 실제 FPS/지연은 Moonlight의 성능 통계 오버레이로 확인"
-            textSize = 15f
-        })
-
-        root.addView(TextView(this).apply {
-            text = "\n실시간 통계 (실측)"
-            textSize = 18f
-        })
-        statsText = TextView(this).apply { textSize = 16f }
-        root.addView(statsText)
-
-        setContentView(ScrollView(this).apply {
-            addView(root, ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ))
-        })
-
-        updateMoonlightStatus()
+        root.addView(connectPanel, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
+        setContentView(root)
     }
 
-    override fun onResume() {
-        super.onResume()
-        updateMoonlightStatus()
-        statsRunning = true
-        handler.post(statsTick)
+    override fun surfaceCreated(holder: SurfaceHolder) { surfaceReady = true }
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+    override fun surfaceDestroyed(holder: SurfaceHolder) { surfaceReady = false; running = false }
+
+    private fun setStatus(msg: String) = runOnUiThread { statusView.text = msg }
+
+    private fun startStreaming(ip: String) {
+        if (!surfaceReady) { setStatus("화면 준비 중입니다. 잠시 후 다시 눌러주세요."); return }
+        running = true
+        connectPanel.visibility = View.GONE
+        statsView.visibility = View.VISIBLE
+        thread(name = "td-stream") { streamLoop(ip) }
     }
 
-    override fun onPause() {
-        super.onPause()
-        statsRunning = false
-        handler.removeCallbacks(statsTick)
-    }
-
-    private fun isMoonlightInstalled(): Boolean = try {
-        packageManager.getPackageInfo(MOONLIGHT_PACKAGE, 0)
-        true
-    } catch (e: PackageManager.NameNotFoundException) {
-        false
-    }
-
-    private fun updateMoonlightStatus() {
-        statusText.text = if (isMoonlightInstalled()) {
-            "Moonlight: 설치됨\n"
-        } else {
-            "Moonlight: 설치되어 있지 않습니다. 아래 버튼으로 설치하세요.\n"
-        }
-    }
-
-    private fun launchMoonlight() {
-        val intent = packageManager.getLaunchIntentForPackage(MOONLIGHT_PACKAGE)
-        if (intent != null) {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(intent)
-        } else {
-            statusText.text = "Moonlight를 찾지 못했습니다. 먼저 설치하세요.\n"
-        }
-    }
-
-    private fun openPlayStore() {
-        val market = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$MOONLIGHT_PACKAGE"))
+    private fun streamLoop(ip: String) {
+        var codec: MediaCodec? = null
         try {
-            startActivity(market)
-        } catch (e: Exception) {
-            startActivity(Intent(
-                Intent.ACTION_VIEW,
-                Uri.parse("https://play.google.com/store/apps/details?id=$MOONLIGHT_PACKAGE")
-            ))
-        }
-    }
+            setStatus("연결 중: $ip:47800")
+            val socket = Socket()
+            socket.tcpNoDelay = true
+            socket.connect(InetSocketAddress(ip, 47800), 5000)
+            val input = DataInputStream(socket.getInputStream())
 
-    /** Sunshine HTTP 포트(47989)에 실제로 TCP 접속을 시도해 도달 가능 여부를 측정한다. */
-    private fun checkSunshine() {
-        val ip = ipInput.text.toString().trim()
-        if (ip.isEmpty()) {
-            statusText.text = "PC IP를 입력하세요.\n"
-            return
-        }
-        statusText.text = "$ip:47989 접속 확인 중…\n"
-        thread {
-            val started = System.currentTimeMillis()
-            val result = try {
-                Socket().use { socket ->
-                    socket.connect(InetSocketAddress(ip, 47989), 3000)
+            val header = ByteArray(24)
+            input.readFully(header)
+            val hb = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
+            val magic = String(header, 0, 4, Charsets.US_ASCII)
+            require(magic == "TDSP") { "서버가 아닙니다 (magic=$magic)" }
+            hb.position(8)
+            val width = hb.int; val height = hb.int; val fps = hb.int
+            runOnUiThread { statsView.text = "연결됨 ${width}x${height} @${fps}fps(목표)" }
+
+            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, width * height)
+                try { setInteger("low-latency", 1) } catch (_: Exception) {}
+            }
+            codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            codec.configure(format, surfaceView.holder.surface, null, 0)
+            codec.start()
+
+            val info = MediaCodec.BufferInfo()
+            var frames = 0L; var bytes = 0L
+            var lastReport = System.nanoTime()
+            var lastFrames = 0L; var lastBytes = 0L
+            var firstPtsUs = -1L; var firstWallUs = 0L
+
+            while (running) {
+                val fh = ByteArray(13)
+                input.readFully(fh)
+                val fb = ByteBuffer.wrap(fh).order(ByteOrder.LITTLE_ENDIAN)
+                val len = fb.int; val ptsUs = fb.long
+                require(len in 1..8_000_000) { "잘못된 프레임 길이: $len" }
+                val data = ByteArray(len)
+                input.readFully(data)
+                bytes += 13L + len
+                if (firstPtsUs < 0) { firstPtsUs = ptsUs; firstWallUs = System.nanoTime() / 1000 }
+
+                val inIndex = codec.dequeueInputBuffer(10_000)
+                if (inIndex >= 0) {
+                    val buf = codec.getInputBuffer(inIndex)!!
+                    buf.clear(); buf.put(data)
+                    codec.queueInputBuffer(inIndex, 0, len, ptsUs, 0)
                 }
-                val ms = System.currentTimeMillis() - started
-                "연결 가능: $ip:47989 응답 (${ms}ms). Moonlight에서 이 PC를 추가하세요."
-            } catch (e: Exception) {
-                "연결 실패: ${e.message}\n같은 네트워크인지, Sunshine이 실행 중인지, 방화벽을 확인하세요."
+                while (true) {
+                    val outIndex = codec.dequeueOutputBuffer(info, 0)
+                    if (outIndex < 0) break
+                    codec.releaseOutputBuffer(outIndex, true)
+                    frames++
+                }
+
+                val now = System.nanoTime()
+                val sec = (now - lastReport) / 1e9
+                if (sec >= 1.0) {
+                    val fpsMeas = (frames - lastFrames) / sec
+                    val mbps = (bytes - lastBytes) * 8 / sec / 1_000_000.0
+                    val driftMs = ((now / 1000 - firstWallUs) - (ptsUs - firstPtsUs)) / 1000.0
+                    runOnUiThread {
+                        statsView.text = "수신 ${"%.1f".format(fpsMeas)}fps · ${"%.1f".format(mbps)}Mbps · 지연 추정 ${"%.0f".format(driftMs)}ms (근사)"
+                    }
+                    lastReport = now; lastFrames = frames; lastBytes = bytes
+                }
             }
-            handler.post { statusText.text = result + "\n" }
-        }
-    }
-
-    private val statsTick = object : Runnable {
-        override fun run() {
-            if (!statsRunning) return
-            statsText.text = buildStats()
-            handler.postDelayed(this, 1000)
-        }
-    }
-
-    private fun buildStats(): String {
-        val sb = StringBuilder()
-
-        // 디스플레이 실측 주사율/해상도
-        @Suppress("DEPRECATION")
-        val display = windowManager.defaultDisplay
-        val mode = display.mode
-        sb.append("디스플레이: ${mode.physicalWidth}×${mode.physicalHeight} @ ${"%.1f".format(mode.refreshRate)}Hz\n")
-        val rates = display.supportedModes.map { it.refreshRate }.distinct().sorted()
-        sb.append("지원 주사율: ${rates.joinToString(", ") { "%.0fHz".format(it) }}\n")
-
-        // 네트워크 종류와 Wi-Fi 링크 속도(실측)
-        val cm = getSystemService(ConnectivityManager::class.java)
-        val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
-        val transport = when {
-            caps == null -> "연결 없음"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "이더넷/USB 테더링"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "모바일 데이터"
-            else -> "기타"
-        }
-        sb.append("네트워크: $transport\n")
-        if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
-            val wifi = applicationContext.getSystemService(WifiManager::class.java)
-            @Suppress("DEPRECATION")
-            val info = wifi?.connectionInfo
-            if (info != null) {
-                sb.append("Wi-Fi 링크 속도: ${info.linkSpeed} Mbps, 신호: ${info.rssi} dBm\n")
+            socket.close()
+        } catch (e: Exception) {
+            setStatus("연결 종료/오류: ${e.message}")
+            runOnUiThread {
+                connectPanel.visibility = View.VISIBLE
+                statsView.visibility = View.GONE
             }
+        } finally {
+            try { codec?.stop(); codec?.release() } catch (_: Exception) {}
+            running = false
         }
-        sb.append("\n스트림 FPS/지연은 Moonlight 성능 오버레이에서 확인하세요.")
-        return sb.toString()
     }
 
-    companion object {
-        private const val MOONLIGHT_PACKAGE = "com.limelight"
+    override fun onDestroy() {
+        running = false
+        super.onDestroy()
     }
 }
