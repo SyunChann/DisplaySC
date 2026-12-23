@@ -12,7 +12,10 @@ public static class DisplayTopology
     public sealed record Target(string Source, string Name, int Technology, int TargetCount, uint RefreshNumerator, uint RefreshDenominator)
     {
         public bool IsIndirect => Technology is 16 or 17;
-        public bool Independent => IsIndirect && TargetCount == 1;
+        // Some IddCx drivers advertise a conventional connector type (e.g. HDMI).
+        // Permit only the observed, exact VDD monitor identity as a compatibility fallback.
+        public bool IsKnownVdd => string.Equals(Name.Trim(), "VDD by MTT", StringComparison.OrdinalIgnoreCase);
+        public bool Independent => (IsIndirect || IsKnownVdd) && TargetCount == 1;
         public double RefreshHz => RefreshDenominator == 0 ? 0 : (double)RefreshNumerator / RefreshDenominator;
         public override string ToString() => $"{Source} · {Name} · {RefreshHz:F1} Hz";
     }

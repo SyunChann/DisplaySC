@@ -53,7 +53,7 @@ GitHub Actions 빌드가 성공하면 Actions 페이지에서 dist 산출물을 
 
 ## 검증 수준 / 제한
 
-- 구현한 경로는 독립 간접 디스플레이만 허용하며 기본/물리/복제 화면을 서버에서 거부합니다. Windows가 간접 디스플레이로 보고하지 않거나 DXGI Desktop Duplication으로 캡처할 수 없는 드라이버는 호환되지 않을 수 있습니다. 실기기에서 DXGI가 동작하지 않으면 Windows Graphics Capture 또는 드라이버 스왑체인 연동이 다음 개발 대상입니다.
+- 구현한 경로는 독립 간접 디스플레이만 허용하며 기본/물리/복제 화면을 서버에서 거부합니다. Windows가 간접 디스플레이로 보고하지 않는 경우, 정확한 모니터 이름이 VDD by MTT이고 복제가 아닌 경우에 한해 호환 경로를 허용합니다. 기타 드라이버 또는 DXGI Desktop Duplication으로 캡처할 수 없는 드라이버는 호환되지 않을 수 있습니다. 실기기에서 DXGI가 동작하지 않으면 Windows Graphics Capture 또는 드라이버 스왑체인 연동이 다음 개발 대상입니다.
 - 별도 가상 디스플레이 드라이버 없이는 Windows에 세 번째 모니터가 생성되지 않습니다.
 - 저장소의 자체 IddCx 소스는 미완성 실험 코드로, 현재 빌드/설치 대상이 아닙니다. 자세한 내용은 [driver/README.md](driver/README.md).
 - Media Foundation 하드웨어 H.264 인코더를 우선 사용하고 소프트웨어 대체 경로를 유지합니다. NVIDIA 하드웨어 선택 및 실제 NVENC 이용 여부는 로그와 GPU Video Encode 사용률로 확인해야 합니다. NVENC SDK 직접 구현은 아닙니다.

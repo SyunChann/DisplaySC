@@ -108,7 +108,7 @@ internal static class Program
         foreach (var d in displays)
             ServerLog.Info($"  {d.Describe()}");
         var topology = DisplayTopology.GetActive();
-        foreach (var t in topology) ServerLog.Info($"  {t} · {(t.Independent ? "독립 가상 화면" : "전송 제외")}");
+        foreach (var t in topology) ServerLog.Info($"  {t} · 기술={t.Technology}, 연결 대상={t.TargetCount} · {(t.Independent ? "독립 가상 화면" : "전송 제외")}");
         ServerLog.Info("독립 가상 화면만 전송합니다. 주 모니터/기존 물리 화면/복제는 제외됩니다.");
         if (opt.ListOnly) return 0;
         if (opt.DisplayName != null)
