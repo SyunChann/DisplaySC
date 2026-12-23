@@ -281,22 +281,10 @@ internal sealed class H264Encoder : IDisposable
             _transform.ProcessInput(0, sample, 0);
         }
 
-        if (_events != null)
-        {
-            var deadline = DateTime.UtcNow.AddMilliseconds(Math.Clamp(1000 / fps, 3, 16));
-            while (DateTime.UtcNow < deadline)
-            {
-                PumpEvents();
-                if (_haveOutput > 0) { DrainOutput(result); break; }
-                Thread.Sleep(1);
-            }
-            PumpEvents();
-            DrainOutput(result);
-        }
-        else
-        {
-            DrainOutput(result);
-        }
+        // Asynchronous hardware MFT: submit without waiting a full frame interval.
+        // Subsequent Encode/PollOutput calls drain available packets in order.
+        if (_events != null) PumpEvents();
+        DrainOutput(result);
         return result;
     }
 
