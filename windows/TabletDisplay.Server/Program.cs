@@ -1,7 +1,6 @@
 // TabletDisplay 자체 서버: DXGI Desktop Duplication 캡처 -> Media Foundation H.264 인코딩 -> TCP 전송
 // 외부 스트리밍 프로그램(Sunshine/Moonlight 등)을 사용하지 않는다.
 using System.Diagnostics;
-using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -217,6 +216,8 @@ internal static class Program
     private static async Task StreamToClientAsync(TcpClient client, DisplayInfo display, int outW, int outH, Options opt, CancellationToken ct)
     {
         ServerLog.Info($"세션 시작: 캡처 {display.Describe()} -> {outW}x{outH} @{opt.Fps}fps");
+        using var capture = new DesktopCapture(display);
+        ServerLog.Info("DXGI 캡처 초기화 완료");
         using var encoder = new H264Encoder(outW, outH, opt.Fps, opt.BitrateMbps * 1_000_000);
         ServerLog.Info($"인코더: {encoder.Description}");
         var stream = client.GetStream();
@@ -233,81 +234,11 @@ internal static class Program
         await stream.WriteAsync(header, ct);
 
         long frameIntervalTicks = Stopwatch.Frequency / opt.Fps;
-        long startTick = Stopwatch.GetTimestamp();
+        long nextTick = Stopwatch.GetTimestamp();
+        long startTick = nextTick;
+        long frameIndex = 0;
         var stats = new Stats();
-        using var pipeline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        using var pending = new BlockingCollection<RawFrame>(boundedCapacity: 1);
-        var free = new ConcurrentQueue<byte[]>();
-        for (int i = 0; i < 3; i++) free.Enqueue(new byte[checked(outW * outH * 3 / 2)]);
-
-        // DXGI device/context and mapping remain on a single dedicated producer thread.
-        // One pending raw frame limits latency. Only pre-encoder frames may be replaced.
-        var captureTask = Task.Factory.StartNew(() =>
-        {
-            try
-            {
-                using var capture = new DesktopCapture(display);
-                ServerLog.Info("DXGI 캡처 초기화 완료 (병렬 캡처/인코딩, 최신 프레임 큐 1)");
-                long nextTick = Stopwatch.GetTimestamp();
-                long lastTopologyCheck = 0;
-                while (!pipeline.IsCancellationRequested)
-                {
-                    long now = Stopwatch.GetTimestamp();
-                    if (now - lastTopologyCheck >= Stopwatch.Frequency)
-                    {
-                        if (!DisplayTopology.GetActive().Any(t => t.Independent && t.Source.Equals(display.Name, StringComparison.OrdinalIgnoreCase)))
-                            throw new InvalidOperationException("가상 확장 화면이 사라졌습니다.");
-                        lastTopologyCheck = Stopwatch.GetTimestamp();
-                    }
-                    while ((now = Stopwatch.GetTimestamp()) < nextTick && !pipeline.IsCancellationRequested)
-                    {
-                        double remainingMs = (nextTick - now) * 1000.0 / Stopwatch.Frequency;
-                        if (remainingMs > 1.5) pipeline.Token.WaitHandle.WaitOne(Math.Max(1, (int)remainingMs - 1));
-                        else Thread.SpinWait(64);
-                    }
-                    if (pipeline.IsCancellationRequested) break;
-                    nextTick = Math.Max(nextTick + frameIntervalTicks, Stopwatch.GetTimestamp());
-                    var timer = Stopwatch.StartNew();
-                    if (!capture.TryCaptureBgra(out IntPtr bgra, out int stride, out int capW, out int capH, timeoutMs: 30))
-                        continue;
-                    long pts = (Stopwatch.GetTimestamp() - startTick) * 1_000_000 / Stopwatch.Frequency;
-                    byte[]? buffer = null;
-                    try
-                    {
-                        Interlocked.Increment(ref stats.Captured);
-                        if (capW != outW || capH != outH) throw new InvalidOperationException("실제 디스플레이 해상도가 변경되었습니다. 서버를 재시작하세요.");
-                        if (!free.TryDequeue(out buffer))
-                        {
-                            Interlocked.Increment(ref stats.RawDropped);
-                            continue;
-                        }
-                        unsafe { BgraToNv12((byte*)bgra, stride, capW, capH, buffer, outW, outH); }
-                        Volatile.Write(ref stats.LastCaptureMs, timer.Elapsed.TotalMilliseconds);
-                        var raw = new RawFrame(buffer, pts);
-                        if (!pending.TryAdd(raw))
-                        {
-                            if (pending.TryTake(out var stale))
-                            {
-                                free.Enqueue(stale.Data);
-                                Interlocked.Increment(ref stats.RawDropped);
-                            }
-                            if (!pending.TryAdd(raw))
-                            {
-                                Interlocked.Increment(ref stats.RawDropped);
-                                continue;
-                            }
-                        }
-                        buffer = null; // ownership transferred to consumer
-                    }
-                    finally
-                    {
-                        capture.ReleaseMapped();
-                        if (buffer != null) free.Enqueue(buffer);
-                    }
-                }
-            }
-            finally { pending.CompleteAdding(); }
-        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        var nv12 = new byte[checked(outW * outH * 3 / 2)];
 
         async Task SendPackets(List<(byte[] Data, bool KeyFrame, long PtsUs)> packets)
         {
@@ -326,36 +257,60 @@ internal static class Program
             }
         }
 
-        try
+        long lastTopologyCheck = 0;
+        while (!ct.IsCancellationRequested)
         {
-            while (!ct.IsCancellationRequested)
+            if (Stopwatch.GetTimestamp() - lastTopologyCheck >= Stopwatch.Frequency)
+            {
+                if (!DisplayTopology.GetActive().Any(t => t.Independent && t.Source.Equals(display.Name, StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidOperationException("가상 확장 화면이 사라졌습니다.");
+                lastTopologyCheck = Stopwatch.GetTimestamp();
+            }
+            // 목표 fps 페이싱 (실측 fps는 통계로 표시, 보장 아님)
+            long now = Stopwatch.GetTimestamp();
+            if (now < nextTick)
+            {
+                int waitMs = (int)((nextTick - now) * 1000 / Stopwatch.Frequency);
+                if (waitMs > 0) await Task.Delay(waitMs, ct);
+            }
+            nextTick = Math.Max(nextTick + frameIntervalTicks, Stopwatch.GetTimestamp());
+
+            var capSw = Stopwatch.StartNew();
+            bool got = capture.TryCaptureBgra(out IntPtr bgra, out int stride, out int capW, out int capH, timeoutMs: 100);
+            if (!got)
             {
                 if (client.Client.Poll(0, SelectMode.SelectRead) && client.Available == 0) break;
-                if (!pending.TryTake(out var raw, 4, pipeline.Token))
-                {
-                    await SendPackets(encoder.PollOutput());
-                    stats.MaybeReport();
-                    if (pending.IsCompleted) break;
-                    continue;
-                }
-                List<(byte[] Data, bool KeyFrame, long PtsUs)> packets;
-                var encSw = Stopwatch.StartNew();
-                try { packets = encoder.Encode(raw.Data, raw.PtsUs, opt.Fps); }
-                finally { free.Enqueue(raw.Data); }
-                stats.EncodeMsTotal += encSw.Elapsed.TotalMilliseconds;
-                stats.EncodeCount++;
-                await SendPackets(packets);
-                stats.MaybeReport();
+                await SendPackets(encoder.PollOutput());
+                stats.MaybeReport(0);
+                continue;
+            } // 화면 변화 없음: 이전 프레임 유지 (클라이언트가 마지막 화면 표시)
+            stats.Captured++;
+            stats.AcquireMsTotal += capture.LastAcquireMs;
+            stats.ReadbackMsTotal += capture.LastReadbackMs;
+            var convertSw = Stopwatch.StartNew();
+            try
+            {
+                if (capW != outW || capH != outH) throw new InvalidOperationException("실제 디스플레이 해상도가 변경되었습니다. 서버를 재시작하세요.");
+                unsafe { BgraToNv12((byte*)bgra, stride, capW, capH, nv12, outW, outH); }
             }
-        }
-        finally
-        {
-            pipeline.Cancel();
-            await captureTask;
+            finally { capture.ReleaseMapped(); }
+            capSw.Stop();
+            stats.ConvertMsTotal += convertSw.Elapsed.TotalMilliseconds;
+
+            var encSw = Stopwatch.StartNew();
+            long ptsUs = (Stopwatch.GetTimestamp() - startTick) * 1_000_000 / Stopwatch.Frequency;
+            var packets = encoder.Encode(nv12, ptsUs, opt.Fps);
+            encSw.Stop();
+            stats.EncodeMsTotal += encSw.Elapsed.TotalMilliseconds;
+            stats.EncodeCount++;
+
+            var sendSw = Stopwatch.StartNew();
+            await SendPackets(packets);
+            stats.SendMsTotal += sendSw.Elapsed.TotalMilliseconds;
+            frameIndex++;
+            stats.MaybeReport(capSw.Elapsed.TotalMilliseconds);
         }
     }
-
-    private sealed record RawFrame(byte[] Data, long PtsUs);
 
     // BGRA -> NV12, BT.601 limited range. Native-size capture only.
     // Process two rows / two pixels together and avoid per-pixel scaling divisions.
@@ -394,28 +349,31 @@ internal static class Program
 
     private sealed class Stats
     {
-        public long Captured, FramesSent, BytesSent, EncodeCount, RawDropped;
-        public double LastCaptureMs;
-        public double EncodeMsTotal;
+        public long Captured, FramesSent, BytesSent, EncodeCount;
+        public double EncodeMsTotal, AcquireMsTotal, ReadbackMsTotal, ConvertMsTotal, SendMsTotal;
         private long _lastReport = Stopwatch.GetTimestamp();
-        private long _lastCaptured, _lastSent, _lastBytes, _lastEncodeCount, _lastDropped;
-        private double _lastEncodeMs;
+        private long _lastCaptured, _lastSent, _lastBytes, _lastEncodeCount;
+        private double _lastEncodeMs, _lastAcquireMs, _lastReadbackMs, _lastConvertMs, _lastSendMs;
 
-        public void MaybeReport()
+        public void MaybeReport(double lastCaptureMs)
         {
             long now = Stopwatch.GetTimestamp();
             double sec = (now - _lastReport) / (double)Stopwatch.Frequency;
             if (sec < 1.0) return;
-            long captured = Interlocked.Read(ref Captured);
-            long dropped = Interlocked.Read(ref RawDropped);
-            double capFps = (captured - _lastCaptured) / sec;
+            double capFps = (Captured - _lastCaptured) / sec;
             double sentFps = (FramesSent - _lastSent) / sec;
             double mbps = (BytesSent - _lastBytes) * 8 / sec / 1_000_000.0;
             long encN = EncodeCount - _lastEncodeCount;
             double encMs = encN > 0 ? (EncodeMsTotal - _lastEncodeMs) / encN : 0;
-            ServerLog.Info($"[실측] 캡처 {capFps:F1}fps, 전송 {sentFps:F1}fps, 인코딩 평균 {encMs:F2}ms, 전송 {mbps:F1}Mbps (최근 캡처+변환 {Volatile.Read(ref LastCaptureMs):F2}ms, 원본 프레임 교체 {dropped - _lastDropped}장)");
-            _lastReport = now; _lastCaptured = captured; _lastSent = FramesSent; _lastDropped = dropped;
+            long capN = Captured - _lastCaptured;
+            double acquireMs = capN > 0 ? (AcquireMsTotal - _lastAcquireMs) / capN : 0;
+            double readbackMs = capN > 0 ? (ReadbackMsTotal - _lastReadbackMs) / capN : 0;
+            double convertMs = capN > 0 ? (ConvertMsTotal - _lastConvertMs) / capN : 0;
+            double sendMs = capN > 0 ? (SendMsTotal - _lastSendMs) / capN : 0;
+            ServerLog.Info($"[실측] 캡처 {capFps:F1}fps, 전송 {sentFps:F1}fps, 인코딩 평균 {encMs:F2}ms, 전송 {mbps:F1}Mbps (프레임 대기 {acquireMs:F2}ms, GPU 읽기/커서 {readbackMs:F2}ms, 색 변환 {convertMs:F2}ms, 전송 호출 {sendMs:F2}ms)");
+            _lastReport = now; _lastCaptured = Captured; _lastSent = FramesSent;
             _lastBytes = BytesSent; _lastEncodeCount = EncodeCount; _lastEncodeMs = EncodeMsTotal;
+            _lastAcquireMs = AcquireMsTotal; _lastReadbackMs = ReadbackMsTotal; _lastConvertMs = ConvertMsTotal; _lastSendMs = SendMsTotal;
         }
     }
 }
@@ -429,6 +387,8 @@ internal sealed class DesktopCapture : IDisposable
     private ID3D11Texture2D? _staging;
     private bool _mapped;
     private bool _frameHeld;
+    public double LastAcquireMs { get; private set; }
+    public double LastReadbackMs { get; private set; }
     // DXGI는 커서를 캡처 이미지에 넣지 않고 별도 메타데이터로 준다. 모양/위치를 보관해 프레임에 합성한다.
     private byte[]? _cursorShape;
     private OutduplPointerShapeInfo _cursorInfo;
@@ -457,6 +417,7 @@ internal sealed class DesktopCapture : IDisposable
     public bool TryCaptureBgra(out IntPtr data, out int stride, out int width, out int height, int timeoutMs)
     {
         data = IntPtr.Zero; stride = 0; width = 0; height = 0;
+        var acquireSw = Stopwatch.StartNew();
         var hr = _duplication.AcquireNextFrame((uint)timeoutMs, out OutduplFrameInfo frameInfo, out IDXGIResource resource);
         if (hr.Failure)
         {
@@ -465,6 +426,8 @@ internal sealed class DesktopCapture : IDisposable
             if (hr.Code == unchecked((int)0x887A0027)) return false;
             throw new InvalidOperationException($"DXGI AcquireNextFrame 실패: {hr}");
         }
+        LastAcquireMs = acquireSw.Elapsed.TotalMilliseconds;
+        var readbackSw = Stopwatch.StartNew();
         _frameHeld = true;
         try
         {
@@ -491,6 +454,7 @@ internal sealed class DesktopCapture : IDisposable
         stride = (int)mapped.RowPitch;
         width = (int)desc.Width;
         height = (int)desc.Height;
+        LastReadbackMs = readbackSw.Elapsed.TotalMilliseconds;
         return true;
         }
         catch
