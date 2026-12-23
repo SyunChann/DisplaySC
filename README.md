@@ -19,6 +19,10 @@ Windows 확장 모니터로 쓰는 무료 도구입니다.
 TabletDisplay는 위 외부 프로그램의 코드를 포함하지 않습니다.
 자세한 라이선스 의무는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)를 보세요.
 
+## 빠른 설치
+
+릴리스에서 TabletDisplay.exe와 APK를 받고, PC에서 `scripts/install-all.ps1`을 실행하면 Virtual Display Driver와 Sunshine을 각 공식 릴리스에서 내려받아 설치합니다. 태블릿에는 Play 스토어에서 Moonlight를 설치하세요.
+
 ## 설치 순서
 
 1. **Virtual Display Driver** 설치
