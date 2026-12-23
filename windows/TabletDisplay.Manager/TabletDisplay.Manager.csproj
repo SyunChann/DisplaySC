@@ -10,4 +10,5 @@
     <!-- Linux/macOS에서 교차 빌드할 때 필요 (Windows에서는 무시됨) -->
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
   </PropertyGroup>
+  <ItemGroup><Compile Include="../Shared/DisplayTopology.cs" Link="DisplayTopology.cs" /></ItemGroup>
 </Project>

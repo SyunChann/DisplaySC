@@ -1,180 +1,136 @@
 using System.Diagnostics;
-using System.Net;
+using System.IO;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Threading;
-using TabletDisplay.Manager.Models;
 using TabletDisplay.Manager.Services;
+using TabletDisplay.Shared;
 
 namespace TabletDisplay.Manager;
 
 public partial class MainWindow : Window
 {
-    private readonly SunshineService _sunshine = new();
-    private readonly VirtualDisplayService _vdd = new();
-    private readonly AdbService _adb = new();
-    private readonly StatsService _stats = new();
-    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(1) };
-
+    private Process? server;
+    private string? adb;
+    private bool usbMapped;
+    private bool busy;
+    private const string Port = "tcp:47800";
     public MainWindow()
     {
         InitializeComponent();
-        ProfileCombo.ItemsSource = DisplayProfile.Presets;
-        ProfileCombo.SelectedIndex = 0;
-        RefreshStatus();
-        ShowLocalIps();
-        PreviewConfigs();
-        _timer.Tick += (_, _) => UpdateStats();
-        _timer.Start();
-        Log("TabletDisplay 관리 프로그램을 시작했습니다.");
-        Log("Sunshine, Virtual Display Driver, Moonlight는 각 프로젝트에서 별도로 설치해야 합니다. (THIRD_PARTY_NOTICES.md 참고)");
+        Loaded += (_, _) => { Refresh(); TransportChanged(TransportBox, null!); };
+        Closing += (_, _) => { StopServer(); if (usbMapped && adb != null) { try { Task.Run(() => ProcessRunner.RunAsync(adb, new[] { "-d", "reverse", "--remove", Port }, 2000)).GetAwaiter().GetResult(); } catch { } } };
     }
-
-    private DisplayProfile SelectedProfile =>
-        ProfileCombo.SelectedItem as DisplayProfile ?? DisplayProfile.Presets[0];
-
-    private void Log(string message)
+    private DisplayTopology.Target? Selected => DisplayBox.SelectedItem as DisplayTopology.Target;
+    private bool Usb => TransportBox.SelectedIndex == 0;
+    private void Log(string s)
     {
-        LogBox.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}{Environment.NewLine}");
-        LogBox.ScrollToEnd();
+        if (Dispatcher.HasShutdownStarted) return;
+        Dispatcher.BeginInvoke(new Action(() => {
+            if (LogBox.Text.Length > 30000) LogBox.Text = LogBox.Text[^16000..];
+            LogBox.AppendText(s + Environment.NewLine); LogBox.ScrollToEnd();
+        }));
     }
-
-    private void RefreshStatus()
+    private void Refresh()
     {
-        var sunshinePath = _sunshine.Detect();
-        SunshineStatusText.Text = sunshinePath == null
-            ? "Sunshine: 설치를 찾지 못했습니다. 공식 릴리스에서 설치하세요."
-            : $"Sunshine: 설치됨 ({sunshinePath}) / 실행 중: {(_sunshine.IsRunning ? "예" : "아니오")}";
-
-        VddStatusText.Text = _vdd.IsDriverDirPresent
-            ? $"Virtual Display Driver: 설정 폴더 있음 ({VirtualDisplayService.DefaultSettingsDir})"
-            : "Virtual Display Driver: 설정 폴더가 없습니다. 드라이버를 먼저 설치하세요.";
-
-        var adbPath = _adb.Detect();
-        AdbStatusText.Text = adbPath == null
-            ? "adb: 찾지 못했습니다. Android SDK platform-tools 설치 시 USB 기능을 쓸 수 있습니다."
-            : $"adb: {adbPath}";
+        if (busy || server != null) return;
+        try
+        {
+            string? previous = Selected?.Source;
+            var list = DisplayTopology.GetActive().Where(x => x.Independent).ToArray();
+            DisplayBox.ItemsSource = list;
+            DisplayBox.SelectedItem = list.FirstOrDefault(t => t.Source == previous) ?? list.FirstOrDefault();
+            DisplayStatus.Text = list.Length == 0 ? "독립 가상 화면 없음. 서명된 VDD 설치 후 Windows에서 '디스플레이 확장'을 설정하세요." : "복제 및 물리 모니터는 자동으로 제외됩니다.";
+            IpBox.ItemsSource = NetworkInterface.GetAllNetworkInterfaces().Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+                .SelectMany(n => n.GetIPProperties().UnicastAddresses).Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork).Select(a => a.Address.ToString()).Distinct().ToArray();
+            IpBox.SelectedIndex = 0;
+        }
+        catch (Exception ex) { Log(ex.Message); }
     }
-
-    private void ShowLocalIps()
+    private void DisplayChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (ModeBox == null) return;
+        try { var t = Selected; var modes = t == null ? Array.Empty<DisplayModes.Mode>() : DisplayModes.List(t.Source); ModeBox.ItemsSource = modes; var current = t == null ? null : DisplayModes.Current(t.Source); ModeBox.SelectedItem = t == null ? null : modes.FirstOrDefault(m => m == current) ?? modes.FirstOrDefault(m => m.Width == 1920 && m.Height == 1200 && m.Hz == 60) ?? modes.FirstOrDefault(); }
+        catch (Exception ex) { Log(ex.Message); }
+    }
+    private void TransportChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (IpBox == null || ConnectInfo == null) return;
+        IpBox.IsEnabled = !Usb;
+        ConnectInfo.Text = Usb ? "USB 디버깅 허용 후 케이블 연결. 태블릿 주소는 127.0.0.1입니다." : "PC IPv4를 선택하세요. 신뢰할 수 있는 LAN에서만 사용하세요(영상 암호화 없음).";
+    }
+    private void RefreshClick(object sender, RoutedEventArgs e) => Refresh();
+    private void SettingsClick(object sender, RoutedEventArgs e) => Open("ms-settings:display");
+    private void DriverClick(object sender, RoutedEventArgs e) => Open("https://github.com/VirtualDrivers/Virtual-Display-Driver/releases");
+    private static void Open(string url) => Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+    private void ApplyClick(object sender, RoutedEventArgs e)
     {
         try
         {
-            var ips = Dns.GetHostAddresses(Dns.GetHostName())
-                .Where(a => a.AddressFamily == AddressFamily.InterNetwork)
-                .Select(a => a.ToString());
-            LocalIpText.Text = "이 PC의 LAN IP: " + string.Join(", ", ips);
+            if (server != null || busy) throw new InvalidOperationException("서버를 먼저 종료하세요.");
+            var t = Selected ?? throw new InvalidOperationException("가상 화면을 선택하세요.");
+            var mode = ModeBox.SelectedItem as DisplayModes.Mode ?? throw new InvalidOperationException("해상도를 선택하세요.");
+            if (!DisplayTopology.GetActive().Any(x => x.Independent && x.Source == t.Source)) throw new InvalidOperationException("가상 화면 구성이 변경되었습니다.");
+            DisplayModes.Apply(t.Source, mode); Log($"가상 화면 모드 적용: {mode}"); Refresh();
         }
-        catch (Exception ex)
-        {
-            LocalIpText.Text = $"LAN IP 확인 실패: {ex.Message}";
-        }
+        catch (Exception ex) { Log(ex.Message); }
     }
-
-    private void PreviewConfigs()
+    private async void StartClick(object sender, RoutedEventArgs e)
     {
-        var profile = SelectedProfile;
-        ConfigPreviewBox.Text =
-            "===== sunshine.conf =====\r\n" +
-            SunshineService.BuildConfig(profile, OutputNameBox.Text) +
-            "\r\n===== vdd_settings.xml =====\r\n" +
-            VirtualDisplayService.BuildSettingsXml(profile, GpuNameBox.Text);
-    }
-
-    private void UpdateStats()
-    {
-        var s = _stats.Sample();
-        var cpu = s.SunshineCpuPercent is { } c ? $"{c:F1}%" : "측정 대기";
-        var mem = s.SunshineMemoryMb is { } m ? $"{m:F0} MB" : "-";
-        var up = s.SunshineUptime is { } u ? u.ToString(@"hh\:mm\:ss") : "-";
-        StatsText.Text =
-            $"Sunshine 실행: {(s.SunshineRunning ? "예" : "아니오")}   CPU: {cpu}   메모리: {mem}   가동: {up}\r\n" +
-            $"네트워크(전체 어댑터 실측): 송신 {s.NetworkSendMbps:F1} Mbps / 수신 {s.NetworkReceiveMbps:F1} Mbps\r\n" +
-            $"선택 프로파일: {SelectedProfile}";
-    }
-
-    private static void OpenUrl(string url) =>
-        Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-
-    // ---- 이벤트 핸들러 ----
-    private void OnRefreshStatus(object sender, RoutedEventArgs e) { RefreshStatus(); Log("상태를 다시 확인했습니다."); }
-
-    private void OnStartSunshine(object sender, RoutedEventArgs e)
-    {
-        try { _sunshine.Start(); Log("Sunshine 시작을 요청했습니다."); }
-        catch (Exception ex) { Log($"Sunshine 시작 실패: {ex.Message}"); }
-        RefreshStatus();
-    }
-
-    private void OnStopSunshine(object sender, RoutedEventArgs e)
-    {
-        _sunshine.Stop();
-        Log("Sunshine 종료를 요청했습니다. (서비스로 실행 중이면 관리자 권한이 필요할 수 있습니다)");
-        RefreshStatus();
-    }
-
-    private void OnOpenWebUi(object sender, RoutedEventArgs e) => SunshineService.OpenWebUi();
-    private void OnOpenSunshineDownload(object sender, RoutedEventArgs e) =>
-        OpenUrl("https://github.com/LizardByte/Sunshine/releases");
-    private void OnOpenVddDownload(object sender, RoutedEventArgs e) =>
-        OpenUrl("https://github.com/VirtualDrivers/Virtual-Display-Driver/releases");
-
-    private void OnProfileChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (IsLoaded) PreviewConfigs();
-    }
-
-    private void OnPreviewConfigs(object sender, RoutedEventArgs e) => PreviewConfigs();
-
-    private void OnApplySunshineConfig(object sender, RoutedEventArgs e)
-    {
+        if (busy || server != null) return;
+        busy = true; StartButton.IsEnabled = false;
         try
         {
-            var text = SunshineService.BuildConfig(SelectedProfile, OutputNameBox.Text);
-            var path = _sunshine.ApplyConfig(text);
-            Log($"Sunshine 설정을 적용했습니다: {path} (기존 파일은 .bak으로 백업)");
-            Log("적용하려면 Sunshine을 재시작하세요.");
+            var t = Selected ?? throw new InvalidOperationException("먼저 독립 가상 화면을 연결하세요.");
+            var current = DisplayModes.Current(t.Source) ?? throw new InvalidOperationException("현재 모드 확인 실패");
+            var desired = ModeBox.SelectedItem as DisplayModes.Mode ?? current;
+            if (desired != current) throw new InvalidOperationException("선택한 해상도/주사율을 먼저 적용하세요.");
+            if (current.Hz is < 30 or > 144) throw new InvalidOperationException("30~144Hz 모드를 사용하세요.");
+            string bind = Usb ? "127.0.0.1" : IpBox.SelectedItem as string ?? throw new InvalidOperationException("PC IP를 선택하세요.");
+            var serverPath = Path.Combine(AppContext.BaseDirectory, "server", "TabletDisplay.Server.exe");
+            if (!File.Exists(serverPath)) throw new FileNotFoundException("서버가 없습니다. build.ps1로 함께 빌드하세요.", serverPath);
+            if (Usb)
+            {
+                adb = new AdbService().Detect() ?? throw new InvalidOperationException("Android SDK platform-tools(adb)를 설치하세요.");
+                var mapped = await ProcessRunner.RunAsync(adb, new[] { "-d", "reverse", "--no-rebind", Port, Port });
+                if (!mapped.Success) throw new InvalidOperationException("USB 장치 하나를 연결하고 USB 디버깅을 승인하세요: " + mapped.Combined);
+                usbMapped = true;
+            }
+            var token = RandomNumberGenerator.GetInt32(100000, 1000000).ToString();
+            var psi = new ProcessStartInfo(serverPath) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true, StandardOutputEncoding = System.Text.Encoding.UTF8, StandardErrorEncoding = System.Text.Encoding.UTF8 };
+            foreach (var arg in new[] { "--source", t.Source, "--fps", current.Hz.ToString(), "--bind", bind, "--bitrate", ((ComboBoxItem)BitrateBox.SelectedItem).Content.ToString()! }) psi.ArgumentList.Add(arg);
+            psi.Environment["DISPLAYSC_TOKEN"] = token;
+            server = new Process { StartInfo = psi, EnableRaisingEvents = true };
+            server.OutputDataReceived += (_, a) => { if (a.Data != null) Log(a.Data); };
+            server.ErrorDataReceived += (_, a) => { if (a.Data != null) Log(a.Data); };
+            server.Exited += (_, _) => Dispatcher.BeginInvoke(new Action(async () => { if (server != null && server.HasExited) { StopServer(); await RemoveUsb(); Reset(); Log("서버 종료"); } }));
+            if (!server.Start()) throw new InvalidOperationException("서버 시작 실패");
+            server.BeginOutputReadLine(); server.BeginErrorReadLine();
+            PairInfo.Text = $"태블릿 PC 주소: {bind}   연결 코드: {token}";
+            StopButton.IsEnabled = true;
+            Log("태블릿 앱에서 위 주소와 연결 코드를 입력하세요.");
         }
-        catch (UnauthorizedAccessException)
-        {
-            Log("권한이 부족합니다. 이 프로그램을 관리자 권한으로 다시 실행한 뒤 적용하세요.");
-        }
-        catch (Exception ex) { Log($"Sunshine 설정 적용 실패: {ex.Message}"); }
+        catch (Exception ex) { Log(ex.Message); StopServer(); await RemoveUsb(); Reset(); }
+        finally { busy = false; if (server == null) StartButton.IsEnabled = true; }
     }
-
-    private void OnApplyVddConfig(object sender, RoutedEventArgs e)
+    private void StopServer()
     {
-        try
-        {
-            var xml = VirtualDisplayService.BuildSettingsXml(SelectedProfile, GpuNameBox.Text);
-            var path = _vdd.ApplySettings(xml);
-            Log($"VDD 설정을 적용했습니다: {path} (기존 파일은 .bak으로 백업)");
-            Log("적용하려면 가상 디스플레이 장치를 다시 시작하거나 PC를 재부팅하세요.");
-        }
-        catch (UnauthorizedAccessException)
-        {
-            Log("권한이 부족합니다. 이 프로그램을 관리자 권한으로 다시 실행한 뒤 적용하세요.");
-        }
-        catch (Exception ex) { Log($"VDD 설정 적용 실패: {ex.Message}"); }
+        var p = server; server = null;
+        if (p == null) return;
+        try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+        p.Dispose();
     }
-
-    private async void OnAdbDevices(object sender, RoutedEventArgs e)
+    private async Task RemoveUsb()
     {
-        _adb.Detect();
-        var r = await _adb.DevicesAsync();
-        Log("adb devices:\r\n" + r.Combined);
+        if (!usbMapped || adb == null) return;
+        usbMapped = false; var result = await ProcessRunner.RunAsync(adb, new[] { "-d", "reverse", "--remove", Port });
+        if (!result.Success) Log("USB reverse 해제 확인: " + result.Combined);
     }
-
-    private async void OnAdbReverse(object sender, RoutedEventArgs e)
+    private void Reset() { PairInfo.Text = ""; StopButton.IsEnabled = false; StartButton.IsEnabled = !busy; }
+    private async void StopClick(object sender, RoutedEventArgs e)
     {
-        _adb.Detect();
-        Log(await _adb.ReverseSunshinePortsAsync());
-    }
-
-    private async void OnAdbReverseRemove(object sender, RoutedEventArgs e)
-    {
-        _adb.Detect();
-        Log(await _adb.RemoveReverseAsync());
+        busy = true; StopServer(); await RemoveUsb(); busy = false; Reset();
     }
 }
