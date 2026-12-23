@@ -1,0 +1,89 @@
+<Window x:Class="TabletDisplay.Manager.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="TabletDisplay — 태블릿 확장 모니터 관리" Height="760" Width="980"
+        WindowStartupLocation="CenterScreen">
+    <Grid Margin="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="180"/>
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,8">
+            <TextBlock Text="TabletDisplay" FontSize="22" FontWeight="Bold" VerticalAlignment="Center"/>
+            <TextBlock Text="  Sunshine + Virtual Display Driver + Moonlight 연동 관리 (한국어)"
+                       VerticalAlignment="Center" Foreground="Gray"/>
+        </StackPanel>
+
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <StackPanel>
+                <GroupBox Header="1. 구성요소 상태 (별도 설치 필요)">
+                    <StackPanel>
+                        <TextBlock x:Name="SunshineStatusText" Text="Sunshine: 확인 중…"/>
+                        <TextBlock x:Name="VddStatusText" Text="Virtual Display Driver: 확인 중…"/>
+                        <TextBlock x:Name="AdbStatusText" Text="adb: 확인 중…"/>
+                        <WrapPanel Margin="0,6,0,0">
+                            <Button Content="상태 다시 확인" Click="OnRefreshStatus"/>
+                            <Button Content="Sunshine 시작" Click="OnStartSunshine"/>
+                            <Button Content="Sunshine 종료" Click="OnStopSunshine"/>
+                            <Button Content="Sunshine 웹 UI 열기 (페어링 PIN 입력)" Click="OnOpenWebUi"/>
+                            <Button Content="Sunshine 다운로드 페이지" Click="OnOpenSunshineDownload"/>
+                            <Button Content="Virtual Display Driver 다운로드" Click="OnOpenVddDownload"/>
+                        </WrapPanel>
+                    </StackPanel>
+                </GroupBox>
+
+                <GroupBox Header="2. 디스플레이 프로파일 (최대 144Hz)">
+                    <StackPanel>
+                        <ComboBox x:Name="ProfileCombo" SelectionChanged="OnProfileChanged"/>
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="Sunshine output_name (선택, 예: \\.\DISPLAY2):" VerticalAlignment="Center"/>
+                            <TextBox x:Name="OutputNameBox" Width="180"/>
+                            <TextBlock Text="GPU 이름 (VDD, 기본값 default):" VerticalAlignment="Center"/>
+                            <TextBox x:Name="GpuNameBox" Width="220" Text="default"/>
+                        </StackPanel>
+                        <TextBlock TextWrapping="Wrap" Foreground="Gray"
+                                   Text="가상 디스플레이 번호는 Windows 설정 &gt; 시스템 &gt; 디스플레이에서 확인하세요. Moonlight 앱에서도 같은 해상도·FPS·비트레이트를 설정해야 합니다."/>
+                        <WrapPanel Margin="0,6,0,0">
+                            <Button Content="설정 미리보기 생성" Click="OnPreviewConfigs"/>
+                            <Button Content="Sunshine 설정 적용 (백업 후)" Click="OnApplySunshineConfig"/>
+                            <Button Content="VDD 설정 적용 (백업 후)" Click="OnApplyVddConfig"/>
+                        </WrapPanel>
+                        <TextBox x:Name="ConfigPreviewBox" Height="170" IsReadOnly="True"
+                                 VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                                 FontFamily="Consolas" AcceptsReturn="True"/>
+                    </StackPanel>
+                </GroupBox>
+
+                <GroupBox Header="3. 연결 (Wi-Fi / USB)">
+                    <StackPanel>
+                        <TextBlock x:Name="LocalIpText" Text="이 PC의 LAN IP: 확인 중…"/>
+                        <TextBlock TextWrapping="Wrap"
+                                   Text="Wi-Fi: 태블릿과 PC를 같은 네트워크에 연결하고 Moonlight에서 위 IP로 PC를 추가한 뒤, Sunshine 웹 UI에 PIN을 입력해 페어링하세요."/>
+                        <TextBlock TextWrapping="Wrap" Margin="0,4,0,0"
+                                   Text="USB: 태블릿 USB 테더링을 켜면 PC와 같은 네트워크로 연결되어 UDP 스트림까지 동작합니다. 아래 adb reverse는 TCP 포트만 포워딩하므로 페어링/제어 확인용이며 영상 스트림에는 테더링이 필요합니다."/>
+                        <WrapPanel Margin="0,6,0,0">
+                            <Button Content="adb 기기 목록" Click="OnAdbDevices"/>
+                            <Button Content="adb reverse (Sunshine TCP 포트)" Click="OnAdbReverse"/>
+                            <Button Content="adb reverse 해제" Click="OnAdbReverseRemove"/>
+                        </WrapPanel>
+                    </StackPanel>
+                </GroupBox>
+
+                <GroupBox Header="4. 실시간 성능 통계 (실측값만 표시)">
+                    <StackPanel>
+                        <TextBlock x:Name="StatsText" FontFamily="Consolas" Text="측정 중…"/>
+                        <TextBlock TextWrapping="Wrap" Foreground="Gray" Margin="0,4,0,0"
+                                   Text="FPS·지연시간은 Sunshine/Moonlight가 외부로 제공하지 않아 여기서 표시하지 않습니다. Moonlight 설정에서 '성능 통계 표시'를 켜면 스트림 중 실제 FPS와 지연을 볼 수 있습니다."/>
+                    </StackPanel>
+                </GroupBox>
+            </StackPanel>
+        </ScrollViewer>
+
+        <GroupBox Grid.Row="2" Header="로그">
+            <TextBox x:Name="LogBox" IsReadOnly="True" VerticalScrollBarVisibility="Auto"
+                     FontFamily="Consolas" AcceptsReturn="True"/>
+        </GroupBox>
+    </Grid>
+</Window>
