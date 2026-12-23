@@ -5,6 +5,9 @@ using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using Vortice;
+using TabletDisplay.Shared;
+using System.Security.Cryptography;
+using System.Text;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -12,7 +15,10 @@ using Vortice.MediaFoundation;
 
 internal sealed class Options
 {
-    public int DisplayIndex = 0;
+    public int DisplayIndex = -1;
+    public string? DisplayName;
+    public string Bind = "127.0.0.1";
+    public string Token = Environment.GetEnvironmentVariable("DISPLAYSC_TOKEN") ?? "";
     public int Fps = 60;
     public int Port = 47800;
     public int BitrateMbps = 40;
@@ -29,6 +35,8 @@ internal sealed class Options
             switch (args[i])
             {
                 case "--display": o.DisplayIndex = int.Parse(Next()); break;
+                case "--source": o.DisplayName = Next(); break;
+                case "--bind": o.Bind = Next(); break;
                 case "--fps": o.Fps = Math.Clamp(int.Parse(Next()), 1, 144); break;
                 case "--port": o.Port = int.Parse(Next()); break;
                 case "--bitrate": o.BitrateMbps = Math.Clamp(int.Parse(Next()), 1, 200); break;
@@ -36,11 +44,13 @@ internal sealed class Options
                 case "--height": o.Height = int.Parse(Next()); break;
                 case "--list": o.ListOnly = true; break;
                 case "--help":
-                    Console.WriteLine("사용법: TabletDisplay.Server [--list] [--display N] [--fps 1..144] [--port 47800] [--bitrate Mbps] [--width W --height H]");
+                    Console.WriteLine("사용법: TabletDisplay.Server [--list] [--source GDI이름 | --display N] [--bind IPv4] [--fps 1..144] [--port 47800] [--bitrate Mbps] [--width W --height H]");
                     Environment.Exit(0); break;
                 default: throw new ArgumentException($"알 수 없는 옵션: {args[i]} (--help 참고)");
             }
         }
+        if (o.Port is < 1024 or > 65535) throw new ArgumentException("포트 범위 오류");
+        if (!o.ListOnly && (o.Token.Length != 6 || !o.Token.All(char.IsAsciiDigit))) throw new ArgumentException("DISPLAYSC_TOKEN 환경 변수에 6자리 연결 코드를 설정하세요.");
         return o;
     }
 }
@@ -97,8 +107,17 @@ internal static class Program
         ServerLog.Info("== 디스플레이 목록 ==");
         foreach (var d in displays)
             ServerLog.Info($"  {d.Describe()}");
-        ServerLog.Info("보조 모니터로 쓰려면 [주 모니터]가 아닌 번호를 --display로 지정하세요. 예: --display 1");
+        var topology = DisplayTopology.GetActive();
+        foreach (var t in topology) ServerLog.Info($"  {t} · 기술={t.Technology}, 연결 대상={t.TargetCount} · {(t.Independent ? "독립 가상 화면" : "전송 제외")}");
+        ServerLog.Info("독립 가상 화면만 전송합니다. 주 모니터/기존 물리 화면/복제는 제외됩니다.");
         if (opt.ListOnly) return 0;
+        if (opt.DisplayName != null)
+            opt.DisplayIndex = displays.FindIndex(d => d.Name.Equals(opt.DisplayName, StringComparison.OrdinalIgnoreCase));
+        else if (opt.DisplayIndex < 0)
+        {
+            var matches = displays.Where(d => !d.IsPrimary && topology.Any(t => t.Independent && t.Source.Equals(d.Name, StringComparison.OrdinalIgnoreCase))).ToArray();
+            if (matches.Length == 1) opt.DisplayIndex = matches[0].Index;
+        }
         if (opt.DisplayIndex < 0 || opt.DisplayIndex >= displays.Count)
         {
             ServerLog.Error($"--display {opt.DisplayIndex} 없음. 위 목록에서 고르세요. 가상 모니터를 켰다면 그 번호를 지정하세요.");
@@ -106,15 +125,24 @@ internal static class Program
             return 2;
         }
         var display = displays[opt.DisplayIndex];
-        int outW = opt.Width > 0 ? opt.Width & ~1 : display.Width & ~1;
-        int outH = opt.Height > 0 ? opt.Height & ~1 : display.Height & ~1;
+        var target = topology.SingleOrDefault(t => t.Independent && t.Source.Equals(display.Name, StringComparison.OrdinalIgnoreCase));
+        if (display.IsPrimary || target == null)
+            throw new InvalidOperationException("독립적인 가상 확장 모니터가 아닙니다. Windows 디스플레이에서 확장 및 VDD를 확인하세요.");
+        if (target.RefreshHz > 0 && opt.Fps > target.RefreshHz + 0.5)
+            throw new InvalidOperationException($"목표 FPS {opt.Fps}가 실제 가상 화면 주사율 {target.RefreshHz:F1}Hz보다 높습니다.");
+        if ((opt.Width != 0 && opt.Width != display.Width) || (opt.Height != 0 && opt.Height != display.Height))
+            throw new InvalidOperationException("전송 크기는 실제 확장 화면과 같아야 합니다. Windows 디스플레이 설정에서 해상도를 변경하세요.");
+        int outW = display.Width;
+        int outH = display.Height;
+        if (outW < 2 || outH < 2 || outW > 3840 || outH > 2160 || outW % 2 != 0 || outH % 2 != 0)
+            throw new InvalidOperationException("지원되는 짝수 해상도(최대 3840×2160)를 선택하세요.");
         ServerLog.Info($"선택된 디스플레이: {display.Describe()} -> 전송 {outW}x{outH} @{opt.Fps}fps(목표), 비트레이트 {opt.BitrateMbps}Mbps");
-        if (display.IsPrimary && displays.Count > 1)
-            ServerLog.Warn("주 모니터를 캡처 중이라 태블릿에는 복제 화면이 보입니다. 보조 모니터를 보내려면 --display에 다른 번호를 지정하세요.");
 
-        var listener = new TcpListener(IPAddress.Any, opt.Port);
+        if (!IPAddress.TryParse(opt.Bind, out var bind) || bind.AddressFamily != AddressFamily.InterNetwork || bind.Equals(IPAddress.Any))
+            throw new ArgumentException("--bind에는 실제 IPv4 주소 또는 127.0.0.1을 입력하세요.");
+        var listener = new TcpListener(bind, opt.Port);
         listener.Start();
-        ServerLog.Info($"TCP {opt.Port} 대기 중. 태블릿 앱에서 이 PC의 IP를 입력하세요. (종료: Ctrl+C)");
+        ServerLog.Info($"TCP {bind}:{opt.Port} 대기 중. 태블릿 앱에서 이 PC의 IP를 입력하세요. (종료: Ctrl+C)");
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 
@@ -133,6 +161,21 @@ internal static class Program
             {
                 client.NoDelay = true;
                 ServerLog.Info($"클라이언트 연결: {client.Client.RemoteEndPoint}");
+                using (var authTimeout = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
+                {
+                    authTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+                    var auth = new byte[6];
+                    await client.GetStream().ReadExactlyAsync(auth, authTimeout.Token);
+                    if (!CryptographicOperations.FixedTimeEquals(auth, Encoding.ASCII.GetBytes(opt.Token)))
+                    {
+                        ServerLog.Warn("연결 코드 불일치");
+                        await Task.Delay(1000, cts.Token);
+                        continue;
+                    }
+                }
+                // Re-check topology on every connection. Never silently stream a different desktop.
+                if (!DisplayTopology.GetActive().Any(t => t.Independent && t.Source.Equals(display.Name, StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidOperationException("가상 화면 연결이 변경되었습니다. 서버를 다시 시작하세요.");
                 await StreamToClientAsync(client, display, outW, outH, opt, cts.Token);
                 ServerLog.Info("세션 정상 종료");
             }
@@ -159,6 +202,7 @@ internal static class Program
             for (uint o = 0; adapter.EnumOutputs(o, out IDXGIOutput output).Success; o++)
             {
                 var desc = output.Description;
+                if (!desc.AttachedToDesktop) { output.Dispose(); continue; }
                 var r = desc.DesktopCoordinates;
                 var output1 = output.QueryInterface<IDXGIOutput1>();
                 output.Dispose();
@@ -181,7 +225,7 @@ internal static class Program
         // 핸드셰이크 헤더 (docs/PROTOCOL.md)
         var header = new byte[24];
         "TDSP"u8.CopyTo(header);
-        BitConverter.TryWriteBytes(header.AsSpan(4), (ushort)1);       // 버전
+        BitConverter.TryWriteBytes(header.AsSpan(4), (ushort)2);       // 버전
         BitConverter.TryWriteBytes(header.AsSpan(6), (ushort)1);       // 코덱 1=H.264
         BitConverter.TryWriteBytes(header.AsSpan(8), outW);
         BitConverter.TryWriteBytes(header.AsSpan(12), outH);
@@ -196,8 +240,32 @@ internal static class Program
         var stats = new Stats();
         var nv12 = new byte[checked(outW * outH * 3 / 2)];
 
+        async Task SendPackets(List<(byte[] Data, bool KeyFrame, long PtsUs)> packets)
+        {
+            foreach (var (data, key, packetPts) in packets)
+            {
+                var fh = new byte[13];
+                BitConverter.TryWriteBytes(fh.AsSpan(0), data.Length);
+                BitConverter.TryWriteBytes(fh.AsSpan(4), packetPts);
+                fh[12] = key ? (byte)1 : (byte)0;
+                using var sendTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                sendTimeout.CancelAfter(TimeSpan.FromSeconds(3));
+                await stream.WriteAsync(fh, sendTimeout.Token);
+                await stream.WriteAsync(data, sendTimeout.Token);
+                stats.BytesSent += 13 + data.Length;
+                stats.FramesSent++;
+            }
+        }
+
+        long lastTopologyCheck = 0;
         while (!ct.IsCancellationRequested)
         {
+            if (Stopwatch.GetTimestamp() - lastTopologyCheck >= Stopwatch.Frequency)
+            {
+                if (!DisplayTopology.GetActive().Any(t => t.Independent && t.Source.Equals(display.Name, StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidOperationException("가상 확장 화면이 사라졌습니다.");
+                lastTopologyCheck = Stopwatch.GetTimestamp();
+            }
             // 목표 fps 페이싱 (실측 fps는 통계로 표시, 보장 아님)
             long now = Stopwatch.GetTimestamp();
             if (now < nextTick)
@@ -209,14 +277,25 @@ internal static class Program
 
             var capSw = Stopwatch.StartNew();
             bool got = capture.TryCaptureBgra(out IntPtr bgra, out int stride, out int capW, out int capH, timeoutMs: 100);
-            if (!got) continue; // 화면 변화 없음: 이전 프레임 유지 (클라이언트가 마지막 화면 표시)
+            if (!got)
+            {
+                if (client.Client.Poll(0, SelectMode.SelectRead) && client.Available == 0) break;
+                await SendPackets(encoder.PollOutput());
+                stats.MaybeReport(0);
+                continue;
+            } // 화면 변화 없음: 이전 프레임 유지 (클라이언트가 마지막 화면 표시)
             stats.Captured++;
+            stats.AcquireMsTotal += capture.LastAcquireMs;
+            stats.ReadbackMsTotal += capture.LastReadbackMs;
+            var convertSw = Stopwatch.StartNew();
             try
             {
+                if (capW != outW || capH != outH) throw new InvalidOperationException("실제 디스플레이 해상도가 변경되었습니다. 서버를 재시작하세요.");
                 unsafe { BgraToNv12((byte*)bgra, stride, capW, capH, nv12, outW, outH); }
             }
             finally { capture.ReleaseMapped(); }
             capSw.Stop();
+            stats.ConvertMsTotal += convertSw.Elapsed.TotalMilliseconds;
 
             var encSw = Stopwatch.StartNew();
             long ptsUs = (Stopwatch.GetTimestamp() - startTick) * 1_000_000 / Stopwatch.Frequency;
@@ -225,66 +304,56 @@ internal static class Program
             stats.EncodeMsTotal += encSw.Elapsed.TotalMilliseconds;
             stats.EncodeCount++;
 
-            foreach (var (data, key) in packets)
-            {
-                var fh = new byte[13];
-                BitConverter.TryWriteBytes(fh.AsSpan(0), data.Length);
-                BitConverter.TryWriteBytes(fh.AsSpan(4), ptsUs);
-                fh[12] = key ? (byte)1 : (byte)0;
-                await stream.WriteAsync(fh, ct);
-                await stream.WriteAsync(data, ct);
-                stats.BytesSent += 13 + data.Length;
-                stats.FramesSent++;
-            }
+            var sendSw = Stopwatch.StartNew();
+            await SendPackets(packets);
+            stats.SendMsTotal += sendSw.Elapsed.TotalMilliseconds;
             frameIndex++;
             stats.MaybeReport(capSw.Elapsed.TotalMilliseconds);
         }
     }
 
-    // BGRA(캡처) -> NV12(인코더 입력), BT.601 limited range. 해상도가 다르면 최근접 샘플링.
+    // BGRA -> NV12, BT.601 limited range. Native-size capture only.
+    // Process two rows / two pixels together and avoid per-pixel scaling divisions.
     private static unsafe void BgraToNv12(byte* src, int stride, int sw, int sh, byte[] dst, int dw, int dh)
     {
-        if (src == null) throw new ArgumentException("캡처 포인터가 null입니다.");
-        if (sw <= 0 || sh <= 0 || dw < 2 || dh < 2 || (dw & 1) != 0 || (dh & 1) != 0)
-            throw new ArgumentException($"변환 해상도 오류: 캡처 {sw}x{sh} -> 출력 {dw}x{dh}");
-        if (stride < sw * 4)
-            throw new ArgumentException($"캡처 stride 오류: {stride} < {sw * 4}");
-        if (dst.Length != checked(dw * dh * 3 / 2))
-            throw new ArgumentException($"NV12 버퍼 크기 오류: {dst.Length} != {dw * dh * 3 / 2}");
+        if (src == null || sw != dw || sh != dh || dw < 2 || dh < 2 || (dw & 1) != 0 || (dh & 1) != 0 ||
+            stride < dw * 4 || dst.Length != checked(dw * dh * 3 / 2))
+            throw new ArgumentException("NV12 변환 버퍼 또는 해상도 오류");
         fixed (byte* d = dst)
         {
-            byte* yPlane = d;
-            byte* uvPlane = d + dw * dh;
-            for (int y = 0; y < dh; y++)
+            byte* uv = d + dw * dh;
+            for (int y = 0; y < dh; y += 2)
             {
-                int sy = y * sh / dh;
-                byte* row = src + sy * stride;
-                for (int x = 0; x < dw; x++)
+                byte* row0 = src + y * stride;
+                byte* row1 = row0 + stride;
+                byte* y0 = d + y * dw;
+                byte* y1 = y0 + dw;
+                byte* uvRow = uv + (y / 2) * dw;
+                for (int x = 0; x < dw; x += 2)
                 {
-                    int sx = x * sw / dw;
-                    byte* p = row + sx * 4;
-                    int b = p[0], g = p[1], r = p[2];
-                    yPlane[y * dw + x] = (byte)Math.Clamp(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16, 0, 255);
-                    if ((y & 1) == 0 && (x & 1) == 0)
-                    {
-                        int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                        int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                        int uvIndex = (y / 2) * dw + x;
-                        uvPlane[uvIndex] = (byte)Math.Clamp(u, 0, 255);
-                        uvPlane[uvIndex + 1] = (byte)Math.Clamp(v, 0, 255);
-                    }
+                    byte* p0 = row0 + x * 4;
+                    byte* p1 = row1 + x * 4;
+                    int b = p0[0], g = p0[1], r = p0[2];
+                    y0[x] = (byte)(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+                    y0[x + 1] = Luma(p0 + 4);
+                    y1[x] = Luma(p1);
+                    y1[x + 1] = Luma(p1 + 4);
+                    uvRow[x] = (byte)(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+                    uvRow[x + 1] = (byte)(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
                 }
             }
         }
     }
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static unsafe byte Luma(byte* p) => (byte)(((66 * p[2] + 129 * p[1] + 25 * p[0] + 128) >> 8) + 16);
 
     private sealed class Stats
     {
         public long Captured, FramesSent, BytesSent, EncodeCount;
-        public double EncodeMsTotal;
+        public double EncodeMsTotal, AcquireMsTotal, ReadbackMsTotal, ConvertMsTotal, SendMsTotal;
         private long _lastReport = Stopwatch.GetTimestamp();
         private long _lastCaptured, _lastSent, _lastBytes, _lastEncodeCount;
-        private double _lastEncodeMs;
+        private double _lastEncodeMs, _lastAcquireMs, _lastReadbackMs, _lastConvertMs, _lastSendMs;
 
         public void MaybeReport(double lastCaptureMs)
         {
@@ -296,9 +365,15 @@ internal static class Program
             double mbps = (BytesSent - _lastBytes) * 8 / sec / 1_000_000.0;
             long encN = EncodeCount - _lastEncodeCount;
             double encMs = encN > 0 ? (EncodeMsTotal - _lastEncodeMs) / encN : 0;
-            ServerLog.Info($"[실측] 캡처 {capFps:F1}fps, 전송 {sentFps:F1}fps, 인코딩 평균 {encMs:F2}ms, 전송 {mbps:F1}Mbps (최근 캡처+변환 {lastCaptureMs:F2}ms)");
+            long capN = Captured - _lastCaptured;
+            double acquireMs = capN > 0 ? (AcquireMsTotal - _lastAcquireMs) / capN : 0;
+            double readbackMs = capN > 0 ? (ReadbackMsTotal - _lastReadbackMs) / capN : 0;
+            double convertMs = capN > 0 ? (ConvertMsTotal - _lastConvertMs) / capN : 0;
+            double sendMs = capN > 0 ? (SendMsTotal - _lastSendMs) / capN : 0;
+            ServerLog.Info($"[실측] 캡처 {capFps:F1}fps, 전송 {sentFps:F1}fps, 인코딩 평균 {encMs:F2}ms, 전송 {mbps:F1}Mbps (프레임 대기 {acquireMs:F2}ms, GPU 읽기/커서 {readbackMs:F2}ms, 색 변환 {convertMs:F2}ms, 전송 호출 {sendMs:F2}ms)");
             _lastReport = now; _lastCaptured = Captured; _lastSent = FramesSent;
             _lastBytes = BytesSent; _lastEncodeCount = EncodeCount; _lastEncodeMs = EncodeMsTotal;
+            _lastAcquireMs = AcquireMsTotal; _lastReadbackMs = ReadbackMsTotal; _lastConvertMs = ConvertMsTotal; _lastSendMs = SendMsTotal;
         }
     }
 }
@@ -312,6 +387,8 @@ internal sealed class DesktopCapture : IDisposable
     private ID3D11Texture2D? _staging;
     private bool _mapped;
     private bool _frameHeld;
+    public double LastAcquireMs { get; private set; }
+    public double LastReadbackMs { get; private set; }
     // DXGI는 커서를 캡처 이미지에 넣지 않고 별도 메타데이터로 준다. 모양/위치를 보관해 프레임에 합성한다.
     private byte[]? _cursorShape;
     private OutduplPointerShapeInfo _cursorInfo;
@@ -340,6 +417,7 @@ internal sealed class DesktopCapture : IDisposable
     public bool TryCaptureBgra(out IntPtr data, out int stride, out int width, out int height, int timeoutMs)
     {
         data = IntPtr.Zero; stride = 0; width = 0; height = 0;
+        var acquireSw = Stopwatch.StartNew();
         var hr = _duplication.AcquireNextFrame((uint)timeoutMs, out OutduplFrameInfo frameInfo, out IDXGIResource resource);
         if (hr.Failure)
         {
@@ -348,6 +426,8 @@ internal sealed class DesktopCapture : IDisposable
             if (hr.Code == unchecked((int)0x887A0027)) return false;
             throw new InvalidOperationException($"DXGI AcquireNextFrame 실패: {hr}");
         }
+        LastAcquireMs = acquireSw.Elapsed.TotalMilliseconds;
+        var readbackSw = Stopwatch.StartNew();
         _frameHeld = true;
         try
         {
@@ -363,17 +443,18 @@ internal sealed class DesktopCapture : IDisposable
                 Width = desc.Width, Height = desc.Height, MipLevels = 1, ArraySize = 1,
                 Format = Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
                 Usage = ResourceUsage.Staging, BindFlags = BindFlags.None,
-                CPUAccessFlags = CpuAccessFlags.Read, MiscFlags = ResourceOptionFlags.None,
+                CPUAccessFlags = CpuAccessFlags.Read | CpuAccessFlags.Write, MiscFlags = ResourceOptionFlags.None,
             });
         }
         _context.CopyResource(_staging, texture);
-        var mapped = _context.Map(_staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+        var mapped = _context.Map(_staging, 0, MapMode.ReadWrite, Vortice.Direct3D11.MapFlags.None);
         _mapped = true;
         CompositeCursor(mapped.DataPointer, (int)mapped.RowPitch, (int)desc.Width, (int)desc.Height);
         data = mapped.DataPointer;
         stride = (int)mapped.RowPitch;
         width = (int)desc.Width;
         height = (int)desc.Height;
+        LastReadbackMs = readbackSw.Elapsed.TotalMilliseconds;
         return true;
         }
         catch
@@ -427,6 +508,7 @@ internal sealed class DesktopCapture : IDisposable
         int ch = (int)_cursorInfo.Height;
         int pitch = (int)_cursorInfo.Pitch;
         if (cw <= 0 || ch <= 0 || pitch <= 0) return;
+        if ((long)pitch * ch > _cursorShape.Length || (int)_cursorInfo.Type == 1 && pitch < (cw + 7) / 8 || (int)_cursorInfo.Type != 1 && pitch < (long)cw * 4) return;
         byte* dst = (byte*)data;
         fixed (byte* shape = _cursorShape)
         {

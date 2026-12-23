@@ -1,6 +1,18 @@
-# TabletDisplay 자체 구현 빌드 (Windows)
+param([switch]$Android)
 $ErrorActionPreference = "Stop"
-dotnet publish windows/TabletDisplay.Server -c Release -r win-x64 --self-contained false -o dist/server
-Write-Host "서버: dist/server/TabletDisplay.Server.exe (.NET 8 런타임 필요)"
-Write-Host "클라이언트 APK는 Android Studio에서 android/ 를 열어 빌드하세요."
-Write-Host "드라이버는 driver/README.md 참고 (WDK + 테스트 서명)."
+Set-Location $PSScriptRoot
+dotnet publish windows/TabletDisplay.Manager -c Release -r win-x64 --self-contained false -o dist/pc
+if ($LASTEXITCODE -ne 0) { throw "Manager build failed" }
+dotnet publish windows/TabletDisplay.Server -c Release -r win-x64 --self-contained false -o dist/pc/server
+if ($LASTEXITCODE -ne 0) { throw "Server build failed" }
+if ($Android) {
+    Push-Location android
+    try {
+        if (Test-Path .\gradlew.bat) { & .\gradlew.bat assembleDebug }
+        else { & gradle assembleDebug }
+        if ($LASTEXITCODE -ne 0) { throw "Android build failed" }
+        New-Item -Force -ItemType Directory ../dist/android | Out-Null
+        Copy-Item app/build/outputs/apk/debug/app-debug.apk ../dist/android/DisplaySC-debug.apk -Force
+    } finally { Pop-Location }
+}
+Write-Host "PC: dist/pc/TabletDisplay.exe (전체 pc 폴더 유지, .NET 8 Desktop Runtime 필요)"

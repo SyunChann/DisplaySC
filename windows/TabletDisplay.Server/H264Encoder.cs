@@ -233,13 +233,13 @@ internal sealed class H264Encoder : IDisposable
     }
 
     /// <summary>NV12 프레임 1장을 넣고, 나온 H.264 패킷(Annex B)들을 반환한다. 패킷이 없을 수도 있다(인코더 지연).</summary>
-    public List<(byte[] Data, bool KeyFrame)> Encode(byte[] nv12, long ptsUs, int fps)
+    public List<(byte[] Data, bool KeyFrame, long PtsUs)> Encode(byte[] nv12, long ptsUs, int fps)
     {
         int expected = _width * _height * 3 / 2;
         if (nv12.Length != expected)
             throw new ArgumentException($"NV12 버퍼 크기 불일치: {nv12.Length} != {expected} ({_width}x{_height})");
 
-        var result = new List<(byte[], bool)>();
+        var result = new List<(byte[], bool, long)>();
         if (_events != null)
         {
             PumpEvents();
@@ -283,7 +283,7 @@ internal sealed class H264Encoder : IDisposable
 
         if (_events != null)
         {
-            var deadline = DateTime.UtcNow.AddMilliseconds(100);
+            var deadline = DateTime.UtcNow.AddMilliseconds(Math.Clamp(1000 / fps, 3, 16));
             while (DateTime.UtcNow < deadline)
             {
                 PumpEvents();
@@ -297,6 +297,14 @@ internal sealed class H264Encoder : IDisposable
         {
             DrainOutput(result);
         }
+        return result;
+    }
+
+    public List<(byte[] Data, bool KeyFrame, long PtsUs)> PollOutput()
+    {
+        var result = new List<(byte[], bool, long)>();
+        if (_events != null) PumpEvents();
+        DrainOutput(result);
         return result;
     }
 
@@ -326,7 +334,7 @@ internal sealed class H264Encoder : IDisposable
 
     private int _unexpectedOutputCount;
 
-    private void DrainOutput(List<(byte[], bool)> result)
+    private void DrainOutput(List<(byte[], bool, long)> result)
     {
         // 비동기 MFT(NVENC)는 출력이 준비되지 않았을 때 ProcessOutput을 부르면
         // MF_E_TRANSFORM_NEED_MORE_INPUT이 아니라 E_UNEXPECTED(0x8000FFFF)를 돌려준다.
@@ -404,7 +412,7 @@ internal sealed class H264Encoder : IDisposable
                     data.CopyTo(merged, _sequenceHeader.Length);
                     data = merged;
                 }
-                result.Add((data, key));
+                result.Add((data, key, outSample.SampleTime / 10));
             }
             finally
             {
