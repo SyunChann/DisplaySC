@@ -11,8 +11,8 @@ android {
         applicationId = "com.tabletdisplay.companion"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
     }
 
     buildTypes {
@@ -30,6 +30,5 @@ android {
 }
 
 // 외부 라이브러리 의존성 없음: Android 프레임워크 API만 사용한다.
-// 실제 스트리밍 디코딩은 별도 설치되는 Moonlight(GPL-3.0)가 담당한다.
 dependencies {
 }

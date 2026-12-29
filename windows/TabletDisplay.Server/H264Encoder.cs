@@ -233,17 +233,29 @@ internal sealed class H264Encoder : IDisposable
     }
 
     /// <summary>NV12 프레임 1장을 넣고, 나온 H.264 패킷(Annex B)들을 반환한다. 패킷이 없을 수도 있다(인코더 지연).</summary>
-    public List<(byte[] Data, bool KeyFrame)> Encode(byte[] nv12, long ptsUs, int fps)
+    public List<(byte[] Data, bool KeyFrame, long PtsUs)> Encode(byte[] nv12, long ptsUs, int fps)
+        => EncodeCore(nv12, ptsUs, fps, true, out _);
+
+    // Never wait for the async MFT to finish the current frame. The streaming loop
+    // drains available output independently and can retry the newest raw frame.
+    public List<(byte[] Data, bool KeyFrame, long PtsUs)> TryEncodePipelined(
+        byte[] nv12, long ptsUs, int fps, out bool accepted)
+        => EncodeCore(nv12, ptsUs, fps, false, out accepted);
+
+    private List<(byte[] Data, bool KeyFrame, long PtsUs)> EncodeCore(
+        byte[] nv12, long ptsUs, int fps, bool wait, out bool accepted)
     {
+        accepted = false;
         int expected = _width * _height * 3 / 2;
         if (nv12.Length != expected)
             throw new ArgumentException($"NV12 버퍼 크기 불일치: {nv12.Length} != {expected} ({_width}x{_height})");
 
-        var result = new List<(byte[], bool)>();
+        var result = new List<(byte[], bool, long)>();
         if (_events != null)
         {
             PumpEvents();
             DrainOutput(result);
+            if (!wait && _needInput <= 0) return result;
             // 인코더가 입력을 받을 준비가 될 때까지 짧게 대기 (무한 대기 금지)
             var deadline = DateTime.UtcNow.AddMilliseconds(500);
             while (_needInput <= 0 && DateTime.UtcNow < deadline)
@@ -281,9 +293,16 @@ internal sealed class H264Encoder : IDisposable
             _transform.ProcessInput(0, sample, 0);
         }
 
+        accepted = true;
         if (_events != null)
         {
-            var deadline = DateTime.UtcNow.AddMilliseconds(100);
+            if (!wait)
+            {
+                PumpEvents();
+                DrainOutput(result);
+                return result;
+            }
+            var deadline = DateTime.UtcNow.AddMilliseconds(Math.Clamp(1000 / fps, 3, 16));
             while (DateTime.UtcNow < deadline)
             {
                 PumpEvents();
@@ -297,6 +316,14 @@ internal sealed class H264Encoder : IDisposable
         {
             DrainOutput(result);
         }
+        return result;
+    }
+
+    public List<(byte[] Data, bool KeyFrame, long PtsUs)> PollOutput()
+    {
+        var result = new List<(byte[], bool, long)>();
+        if (_events != null) PumpEvents();
+        DrainOutput(result);
         return result;
     }
 
@@ -326,7 +353,7 @@ internal sealed class H264Encoder : IDisposable
 
     private int _unexpectedOutputCount;
 
-    private void DrainOutput(List<(byte[], bool)> result)
+    private void DrainOutput(List<(byte[], bool, long)> result)
     {
         // 비동기 MFT(NVENC)는 출력이 준비되지 않았을 때 ProcessOutput을 부르면
         // MF_E_TRANSFORM_NEED_MORE_INPUT이 아니라 E_UNEXPECTED(0x8000FFFF)를 돌려준다.
@@ -404,7 +431,7 @@ internal sealed class H264Encoder : IDisposable
                     data.CopyTo(merged, _sequenceHeader.Length);
                     data = merged;
                 }
-                result.Add((data, key));
+                result.Add((data, key, outSample.SampleTime / 10));
             }
             finally
             {
