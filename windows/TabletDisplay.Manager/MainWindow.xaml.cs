@@ -8,6 +8,9 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Text.RegularExpressions;
+using System.Windows.Threading;
+using Forms = System.Windows.Forms;
+using Drawing = System.Drawing;
 using TabletDisplay.Manager.Services;
 using TabletDisplay.Shared;
 
@@ -20,6 +23,13 @@ public partial class MainWindow : Window
     private bool usbMapped;
     private bool busy;
     private bool closing;
+    private bool settingsReady;
+    private ConnectionSettings previousSettings = new();
+    private readonly DispatcherTimer saveTimer = new() { Interval = TimeSpan.FromMilliseconds(300) };
+    private Forms.NotifyIcon? tray;
+    private Forms.ToolStripMenuItem? trayStop;
+    private Drawing.Icon? trayIcon;
+    private Forms.ContextMenuStrip? trayMenu;
     private string? pairAddress, pairToken;
     private static readonly Regex Performance = new(@"전송 (?<fps>[0-9.,]+)fps, (?:인코딩 평균 [0-9.,]+ms, 전송 )?(?<mbps>[0-9.,]+)Mbps", RegexOptions.CultureInvariant);
     private static readonly Regex Processing = new(@"캡처~전송 호출 완료 (?<ms>[0-9.,]+)ms", RegexOptions.CultureInvariant);
@@ -33,16 +43,128 @@ public partial class MainWindow : Window
             new DisplayModes.Mode(2944,1840,60), new DisplayModes.Mode(2944,1840,120), new DisplayModes.Mode(2944,1840,144)
         };
         AutoModeBox.SelectedIndex = 0;
-        Loaded += (_, _) => { Refresh(); AutoModeChanged(this, null!); TransportChanged(TransportBox, null!); };
+        InitializeTray();
+        StateChanged += (_, _) => { if (WindowState == WindowState.Minimized && tray != null) { ShowInTaskbar = false; Hide(); } };
+        saveTimer.Tick += (_, _) => { saveTimer.Stop(); SaveSettings(); };
+        Loaded += (_, _) => {
+            if (settingsReady) return;
+            LoadSettings();
+            settingsReady = true;
+            foreach (var box in new[] { AutoModeBox, DisplayBox, ModeBox, BitrateBox, ConversionBox, TransportBox, IpBox })
+                box.SelectionChanged += (_, _) => QueueSettingsSave();
+            foreach (var box in new[] { AutoDisplayBox, LowLatencyBox })
+            {
+                box.Checked += (_, _) => QueueSettingsSave();
+                box.Unchecked += (_, _) => QueueSettingsSave();
+            }
+        };
         Closing += async (_, e) =>
         {
             if (closing) return;
             e.Cancel = true;
-            if (busy) { Log("진행 중인 작업이 끝난 후 창을 닫으세요."); return; }
+            if (busy) { RestoreWindow(); Log("진행 중인 작업이 끝난 후 창을 닫으세요."); LogExpander.IsExpanded = true; return; }
             busy = true;
-            await StopServerAsync(); await RemoveUsb();
-            closing = true; Close();
+            saveTimer.Stop(); SaveSettings();
+            try { await StopServerAsync(); await RemoveUsb(); }
+            finally
+            {
+                if (tray != null) { tray.Visible = false; tray.Dispose(); tray = null; }
+                trayMenu?.Dispose(); trayIcon?.Dispose();
+                closing = true; Close();
+            }
         };
+    }
+    private void InitializeTray()
+    {
+        try
+        {
+            trayIcon = Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath!) ?? (Drawing.Icon)Drawing.SystemIcons.Application.Clone();
+            trayStop = new Forms.ToolStripMenuItem("서버 종료", null, (_, _) => Dispatcher.BeginInvoke(new Action(() => StopClick(this, null!)))) { Enabled = false };
+            trayMenu = new Forms.ContextMenuStrip();
+            trayMenu.Items.Add("DisplaySC 열기", null, (_, _) => Dispatcher.BeginInvoke(new Action(RestoreWindow)));
+            trayMenu.Items.Add(trayStop);
+            trayMenu.Items.Add(new Forms.ToolStripSeparator());
+            trayMenu.Items.Add("프로그램 종료", null, (_, _) => Dispatcher.BeginInvoke(new Action(Close)));
+            tray = new Forms.NotifyIcon { Icon = trayIcon, Text = "DisplaySC · 대기 중", ContextMenuStrip = trayMenu, Visible = true };
+            tray.DoubleClick += (_, _) => Dispatcher.BeginInvoke(new Action(RestoreWindow));
+        }
+        catch (Exception ex)
+        {
+            tray?.Dispose(); tray = null;
+            trayMenu?.Dispose(); trayMenu = null; trayIcon?.Dispose(); trayIcon = null;
+            Log("트레이 초기화 실패: " + ex.Message);
+        }
+    }
+    private void RestoreWindow()
+    {
+        ShowInTaskbar = true;
+        Show(); WindowState = WindowState.Normal; Activate();
+    }
+    private void QueueSettingsSave()
+    {
+        if (!settingsReady || closing) return;
+        saveTimer.Stop(); saveTimer.Start();
+    }
+    private void LoadSettings()
+    {
+        try { previousSettings = ConnectionSettingsStore.Load(); }
+        catch (Exception ex) { Log("저장된 설정 읽기 실패, 기본값 사용: " + ex.Message); }
+        var value = previousSettings;
+        AutoDisplayBox.IsChecked = value.Automatic;
+        TransportBox.SelectedIndex = value.Usb ? 0 : 1;
+        Refresh();
+        AutoModeChanged(this, null!); TransportChanged(TransportBox, null!);
+        var preset = new DisplayModes.Mode(value.Width, value.Height, value.Hz);
+        if (AutoModeBox.Items.Contains(preset)) AutoModeBox.SelectedItem = preset;
+        if (value.ManualSource != null)
+        {
+            var target = DisplayBox.Items.OfType<DisplayTopology.Target>().FirstOrDefault(t => t.Source == value.ManualSource);
+            if (target != null)
+            {
+                DisplayBox.SelectedItem = target;
+                var manual = new DisplayModes.Mode(value.ManualWidth, value.ManualHeight, value.ManualHz);
+                if (ModeBox.Items.Contains(manual)) ModeBox.SelectedItem = manual;
+            }
+        }
+        if (value.Ip != null)
+        {
+            if (IpBox.Items.Contains(value.Ip)) IpBox.SelectedItem = value.Ip;
+            else if (!Usb)
+            {
+                IpBox.SelectedIndex = IpBox.Items.Count == 1 ? 0 : -1;
+                Log("저장한 LAN 주소가 변경되었습니다. PC 주소를 다시 확인하세요.");
+            }
+        }
+        var bitrate = BitrateBox.Items.OfType<ComboBoxItem>().FirstOrDefault(x => x.Content?.ToString() == value.Bitrate.ToString());
+        if (bitrate != null) BitrateBox.SelectedItem = bitrate;
+        var conversion = ConversionBox.Items.OfType<ComboBoxItem>().FirstOrDefault(x => x.Tag?.ToString() == value.Conversion);
+        if (conversion != null) ConversionBox.SelectedItem = conversion;
+        LowLatencyBox.IsChecked = value.LowLatency;
+    }
+    private void SaveSettings()
+    {
+        if (!settingsReady) return;
+        try
+        {
+            var preset = AutoModeBox.SelectedItem as DisplayModes.Mode;
+            var manual = ModeBox.SelectedItem as DisplayModes.Mode;
+            var bitrate = (BitrateBox.SelectedItem as ComboBoxItem)?.Content?.ToString();
+            var value = previousSettings with
+            {
+                Automatic = Automatic, Usb = Usb, Ip = IpBox.SelectedItem as string ?? previousSettings.Ip,
+                Width = preset?.Width ?? previousSettings.Width, Height = preset?.Height ?? previousSettings.Height,
+                Hz = preset?.Hz ?? previousSettings.Hz,
+                ManualSource = Selected?.Source ?? previousSettings.ManualSource,
+                ManualWidth = manual?.Width ?? previousSettings.ManualWidth,
+                ManualHeight = manual?.Height ?? previousSettings.ManualHeight,
+                ManualHz = manual?.Hz ?? previousSettings.ManualHz,
+                Bitrate = int.TryParse(bitrate, out int b) ? b : previousSettings.Bitrate,
+                Conversion = (ConversionBox.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "auto",
+                LowLatency = LowLatencyBox.IsChecked == true,
+            };
+            ConnectionSettingsStore.Save(value); previousSettings = value;
+        }
+        catch (Exception ex) { Log("설정 저장 실패: " + ex.Message); }
     }
     private DisplayTopology.Target? Selected => DisplayBox.SelectedItem as DisplayTopology.Target;
     private bool Automatic => AutoDisplayBox.IsChecked == true;
@@ -69,6 +191,8 @@ public partial class MainWindow : Window
     private void SetStatus(string label, string color)
     {
         StatusText.Text = label;
+        if (tray != null) tray.Text = "DisplaySC · " + label;
+        if (trayStop != null) trayStop.Enabled = server != null && label != "종료 중" && label != "준비 중";
         StatusDot.Fill = new SolidColorBrush((Color)ColorConverter.ConvertFromString(color));
     }
     private void ClearMetrics() { FpsText.Text = MbpsText.Text = LatencyText.Text = "—"; }
@@ -143,6 +267,7 @@ public partial class MainWindow : Window
     private async void StartClick(object sender, RoutedEventArgs e)
     {
         if (busy || server != null) return;
+        saveTimer.Stop(); SaveSettings();
         busy = true; StartButton.IsEnabled = false; LockSettings(true); ClearMetrics(); SetStatus("준비 중", "#F7D58B");
         PairInfo.Text = "서버 준비 중…";
         try
@@ -258,6 +383,7 @@ public partial class MainWindow : Window
     }
     private async void StopClick(object sender, RoutedEventArgs e)
     {
+        if (busy || server == null) return;
         busy = true; StopButton.IsEnabled = false; CopyButton.IsEnabled = false; SetStatus("종료 중", "#F7D58B"); await StopServerAsync(); await RemoveUsb(); busy = false; Reset();
     }
 }

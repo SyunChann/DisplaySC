@@ -31,6 +31,20 @@
 | 실시간 통계 | PC 전송 FPS·Mbps·처리 시간, Android 수신·디코딩·렌더 통계 |
 | 앱 | 한국어 Windows WPF 관리창, Kotlin Android 앱, 통일된 SC 아이콘 |
 
+## 설치 프로그램 (Windows 11 x64)
+
+[GitHub Actions](https://github.com/SyunChann/DisplaySC/actions/workflows/build.yml) 성공한 빌드의 `DisplaySC` artifact에서 `installer/DisplaySC-Setup-x64.exe`를 실행하세요. 관리자 권한 승인 후 일반적인 설치 창을 통해 설치됩니다.
+
+- Windows 시작 메뉴와 선택적인 바탕 화면 바로 가기를 생성합니다.
+- .NET 8 런타임이 포함되어 있어 SDK나 PowerShell 빌드가 필요 없습니다.
+- 설치/실행 파일은 현재 코드 서명되지 않았습니다. 출처가 이 프로젝트의 빌드인지 확인한 뒤 실행하세요.
+- MTT VDD는 서명된 공식 드라이버를 최초 한 번 별도 설치해야 합니다. USB 연결용 ADB 역시 별도 설치합니다.
+- Wi-Fi 연결은 Windows 방화벽의 개인 네트워크 허용 여부를 확인합니다. 설치 프로그램은 방화벽 및 드라이버를 자동 변경하지 않습니다.
+- 설치 경로 기본값: `C:\Program Files\DisplaySC`. Windows 설정의 설치된 앱에서 제거할 수 있습니다.
+- 업데이트/제거 전 트레이의 **프로그램 종료**를 눌러 서버와 가상 화면을 정리합니다.
+- 창의 최소화 버튼은 시스템 트레이로 숨기며, 트레이 아이콘을 더블클릭하거나 메뉴로 복원합니다. 창 X 또는 트레이의 프로그램 종료는 정상 종료입니다.
+- 마지막 연결 방식, LAN 주소, 해상도/Hz, 비트레이트, 자동 모니터 및 변환 모드를 `%LOCALAPPDATA%\DisplaySC\settings.json`에 저장합니다. 연결 코드는 매 서버 실행 시 새로 생성합니다. 제거해도 개인 설정은 보존됩니다.
+
 ## 시작하기
 
 ### 1. 준비
@@ -144,6 +158,12 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Android
 | Windows 서버 | `dist/pc/server/TabletDisplay.Server.exe` |
 | Android APK | `dist/android/DisplaySC-debug.apk` |
 
+설치 프로그램까지 직접 빌드하려면 Inno Setup 6.4 이상을 설치한 뒤:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -Installer
+```
+결과: `dist/installer/DisplaySC-Setup-x64.exe`. CI는 설치 → 포함된 서버 WARP 테스트 → 제거 검증도 수행합니다.
+
 관리자 실행:
 
 ```powershell
@@ -163,7 +183,7 @@ Start-Process ".\dist\pc\TabletDisplay.exe" -Verb RunAs
 | 끊김 / 낮은 FPS | 화면 갱신 테스트, 비트레이트 조정, USB 비교, 저지연 옵션 A/B 테스트 |
 | 화면이 남음 | 정상 서버 종료 후 다음 자동 시작 또는 장치 관리자에서 MTT VDD 비활성화 |
 
-관리창에서 **실행 로그**를 펼치면 상세 로그를 확인할 수 있습니다. 서버 파일 로그는 실행 폴더의 `server/server.log`에 기록됩니다.
+관리창에서 **실행 로그**를 펼치면 상세 로그를 확인할 수 있습니다. 서버 파일 로그는 `%LOCALAPPDATA%\DisplaySC\server.log`에 기록됩니다.
 
 ## 제한 및 개발 방향
 

@@ -2,7 +2,7 @@
 internal static class ServerLog
 {
     private static readonly object Gate = new();
-    private static readonly string LogPath = Path.Combine(AppContext.BaseDirectory, "server.log");
+    private static readonly string LogPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DisplaySC", "server.log");
     private static bool _fileFailed;
 
     public static string FilePath => LogPath;
@@ -21,7 +21,7 @@ internal static class ServerLog
         {
             try { (error ? Console.Error : Console.Out).WriteLine(line); } catch { /* 콘솔 없음 */ }
             if (_fileFailed) return;
-            try { File.AppendAllText(LogPath, line + Environment.NewLine); }
+            try { Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!); File.AppendAllText(LogPath, line + Environment.NewLine); }
             catch
             {
                 _fileFailed = true;

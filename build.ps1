@@ -1,4 +1,4 @@
-param([switch]$Android, [switch]$TestGpu)
+param([switch]$Android, [switch]$TestGpu, [switch]$Installer)
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 dotnet publish windows/TabletDisplay.Manager -c Release -r win-x64 --self-contained false -o dist/pc
@@ -18,5 +18,8 @@ if ($Android) {
         New-Item -Force -ItemType Directory ../dist/android | Out-Null
         Copy-Item app/build/outputs/apk/debug/app-debug.apk ../dist/android/DisplaySC-debug.apk -Force
     } finally { Pop-Location }
+}
+if ($Installer -or $env:GITHUB_ACTIONS -eq 'true') {
+    & .\installer\build-installer.ps1 -SmokeTest:($env:GITHUB_ACTIONS -eq 'true')
 }
 Write-Host "PC: dist/pc/TabletDisplay.exe (전체 pc 폴더 유지, .NET 8 Desktop Runtime 필요)"

@@ -3,6 +3,8 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>TabletDisplay</AssemblyName>
@@ -11,6 +13,7 @@
     <!-- Linux/macOS에서 교차 빌드할 때 필요 (Windows에서는 무시됨) -->
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
   </PropertyGroup>
+  <ItemGroup><Using Remove="System.Windows.Forms" /><Using Remove="System.Drawing" /></ItemGroup>
   <ItemGroup><Resource Include="Assets/DisplaySC.ico" /><Resource Include="../../docs/assets/displaysc.png" Link="Assets/DisplaySC.png" /></ItemGroup>
   <ItemGroup><Compile Include="../Shared/DisplayTopology.cs" Link="DisplayTopology.cs" /></ItemGroup>
 </Project>
