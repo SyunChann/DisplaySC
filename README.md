@@ -1,101 +1,152 @@
 <div align="center">
-  <img src="docs/assets/displaysc.png" width="100" alt="DisplaySC 로고">
+  <img src="docs/assets/displaysc.png" width="112" alt="DisplaySC 로고">
 
   # DisplaySC
 
-  **Android 태블릿을 Windows의 진짜 확장 모니터로.**
+  **태블릿을 나만의 확장 모니터로.**
 
-  Windows · Android · USB / Wi-Fi · 저지연 H.264
+  사용하지 않는 Android 태블릿을 Windows의 두 번째, 세 번째 모니터로 활용하세요.
 
+  [![Release](https://img.shields.io/github/v/release/SyunChann/DisplaySC?label=Release)](https://github.com/SyunChann/DisplaySC/releases/latest)
   [![Build](https://github.com/SyunChann/DisplaySC/actions/workflows/build.yml/badge.svg)](https://github.com/SyunChann/DisplaySC/actions/workflows/build.yml)
-  [![.NET](https://img.shields.io/badge/.NET-8-512BD4)](https://dotnet.microsoft.com/download/dotnet/8.0)
-  [![Android](https://img.shields.io/badge/Android-Kotlin-3DDC84)](https://developer.android.com/)
   [![License](https://img.shields.io/badge/license-MIT-087D70)](LICENSE)
 
-  [다운로드 (Releases)](https://github.com/SyunChann/DisplaySC/releases/latest) · [시작하기](#시작하기) · [권장-설정](#권장-설정) · [성능](#실측-성능) · [빌드](#소스에서-빌드)
+  **[Windows 다운로드](https://github.com/SyunChann/DisplaySC/releases/latest/download/DisplaySC-Setup-x64.exe) · [Android 다운로드](https://github.com/SyunChann/DisplaySC/releases/latest/download/DisplaySC-Android.apk)**
 
+  [주요 기능](#주요-기능) · [설치 및 연결](#설치-및-연결) · [권장 설정](#권장-설정) · [문제 해결](#문제-해결) · [개발자 가이드](#개발자-가이드)
 </div>
 
 ---
 
 ## DisplaySC란?
 
-일반 화면 복제가 아닌 **독립된 Windows 확장 화면**을 Android 태블릿으로 전송하는 무료 개인 프로젝트입니다. 기존 두 모니터를 유지한 채 태블릿을 세 번째 모니터로 사용할 수 있습니다. Sunshine, Moonlight 등 별도의 스트리밍 앱은 필요하지 않습니다.
+DisplaySC는 Android 태블릿을 Windows PC의 **독립적인 확장 모니터**로 사용할 수 있도록 만든 무료 오픈소스 프로그램입니다.
 
-| 기능 | 현재 지원 |
+기존 화면을 복제하는 것이 아니라 별도의 작업 공간을 추가하므로, 태블릿에 문서, 메신저, 영상, 개발 도구 등을 띄워 놓고 PC의 메인 화면과 함께 사용할 수 있습니다. Sunshine이나 Moonlight 같은 별도 스트리밍 앱은 필요하지 않습니다.
+
+## 주요 기능
+
+| 기능 | 설명 |
 | --- | --- |
-| 확장 화면 | 설치된 MTT VDD를 연결 시 자동 활성화, 종료 시 비활성화 |
-| 연결 | USB (ADB reverse), 같은 LAN의 Wi-Fi / USB 테더링 |
-| 해상도 / 주사율 | 1920×1200 ~ 2944×1840 프리셋, 최대 144Hz 설정 (드라이버 지원 필요) |
-| 저지연 전송 | DXGI 캡처, Media Foundation H.264 하드웨어 인코더 우선 |
-| 실시간 통계 | PC 전송 FPS·Mbps·처리 시간, Android 수신·디코딩·렌더 통계 |
-| 앱 | 한국어 Windows WPF 관리창, Kotlin Android 앱, 통일된 SC 아이콘 |
+| 확장 모니터 | 기존 물리 모니터를 유지하고 태블릿에 별도의 화면 추가 |
+| USB / Wi-Fi | 케이블 연결 또는 같은 네트워크에서 무선 연결 |
+| 해상도 및 주사율 설정 | 태블릿 비율에 맞는 해상도, 최대 144Hz 설정 |
+| 부드러운 화면 | 하드웨어 인코딩 우선, 저지연 화면 전송 |
+| 자동 화면 관리 | 연결 시 가상 화면 활성화, 연결 종료 시 비활성화 |
+| 편리한 사용 | 한국어 UI, 시스템 트레이, 마지막 연결 설정 저장 |
+| 실시간 상태 | FPS, 전송량, PC 처리 시간과 Android 성능 통계 |
 
-## 설치 프로그램 (Windows 11 x64)
+> 최대 주사율과 실제 전송·표시 성능은 드라이버, PC 및 태블릿 성능에 따라 다릅니다. 144FPS 실기기 전송은 아직 검증되지 않았습니다.
 
-[GitHub Releases](https://github.com/SyunChann/DisplaySC/releases/latest)에서 `DisplaySC-Setup-x64.exe`를 다운로드하고 실행하세요. 관리자 권한 승인 후 일반적인 설치 창을 통해 설치됩니다.
+## 다운로드
 
-- Windows 시작 메뉴와 선택적인 바탕 화면 바로 가기를 생성합니다.
-- .NET 8 런타임이 포함되어 있어 SDK나 PowerShell 빌드가 필요 없습니다.
-- 설치/실행 파일은 현재 코드 서명되지 않았습니다. 출처가 이 프로젝트의 빌드인지 확인한 뒤 실행하세요.
-- MTT VDD는 서명된 공식 드라이버를 최초 한 번 별도 설치해야 합니다. USB 연결용 ADB 역시 별도 설치합니다.
-- Wi-Fi 연결은 Windows 방화벽의 개인 네트워크 허용 여부를 확인합니다. 설치 프로그램은 방화벽 및 드라이버를 자동 변경하지 않습니다.
-- 설치 경로 기본값: `C:\Program Files\DisplaySC`. Windows 설정의 설치된 앱에서 제거할 수 있습니다.
-- 업데이트/제거 전 트레이의 **프로그램 종료**를 눌러 서버와 가상 화면을 정리합니다.
-- 창의 X 및 최소화 버튼은 시스템 트레이로 숨기며 연결은 유지됩니다. 트레이 아이콘을 더블클릭하거나 메뉴로 복원하고, **프로그램 종료**를 선택해야 실제 종료합니다.
-- 마지막 연결 방식, LAN 주소, 해상도/Hz, 비트레이트, 자동 모니터 및 변환 모드를 `%LOCALAPPDATA%\DisplaySC\settings.json`에 저장합니다. 연결 코드는 매 서버 실행 시 새로 생성합니다. 제거해도 개인 설정은 보존됩니다.
+| 플랫폼 | 파일 |
+| --- | --- |
+| Windows 11 (64비트) | [DisplaySC-Setup-x64.exe](https://github.com/SyunChann/DisplaySC/releases/latest/download/DisplaySC-Setup-x64.exe) |
+| Android 8.0 이상 (APK 최소 지원 버전) | [DisplaySC-Android.apk](https://github.com/SyunChann/DisplaySC/releases/latest/download/DisplaySC-Android.apk) |
 
-## 시작하기
+[전체 릴리스 및 변경 사항](https://github.com/SyunChann/DisplaySC/releases)
 
-### 1. 준비
+Windows 설치 프로그램에는 .NET 런타임이 포함되어 있어 별도의 SDK, PowerShell 명령 또는 소스 빌드가 필요하지 않습니다.
 
-- Windows 11 x64 PC와 Android 태블릿
-- [Virtual Display Driver 공식 릴리스](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases)에서 호환되는 **서명된 MTT VDD** 설치 (최초 1회)
-- [GitHub Releases](https://github.com/SyunChann/DisplaySC/releases/latest)에서 다운로드
-  - Windows: `DisplaySC-Setup-x64.exe` 설치 (.NET 런타임 포함)
-  - Android: `DisplaySC-Android.apk` 설치 (디버그 서명)
-- 개발용 포터블 빌드는 [GitHub Actions](https://github.com/SyunChann/DisplaySC/actions/workflows/build.yml)의 artifact를 이용할 수 있습니다. 포터블 빌드에는 .NET 8 Desktop Runtime이 필요합니다.
+> **설치 전 확인:** Windows 설치 파일은 코드 서명되지 않았으며 Android APK는 디버그 서명입니다. 공식 저장소의 릴리스인지 확인하고, 제공된 SHA256SUMS.txt로 파일을 검증하세요. Android 최소 OS 버전은 빌드 설정 기준이며 모든 기기에서의 동작을 보장하지 않습니다.
 
-VDD는 한 개의 가상 모니터만 생성하도록 설정합니다. 다른 가상 모니터 프로그램(SuperDisplay 등)을 종료하세요. 드라이버는 이 프로젝트에 포함되지 않습니다.
+## 설치 및 연결
 
-### 2. PC에서 실행
+### 1. 최초 설치
 
-1. 시작 메뉴 또는 바탕 화면에서 **DisplaySC**를 실행하고 관리자 권한을 승인합니다.
-2. **가상 모니터 자동 생성 및 제거**를 체크합니다.
-3. 해상도 및 주사율, 비트레이트를 선택합니다. 처음에는 1920×1200 / 60Hz로 확인한 뒤 120Hz로 올리세요.
-4. USB 또는 Wi-Fi 연결 방식을 선택하고 **연결 시작**을 누릅니다.
-5. PC 주소와 6자리 연결 코드가 표시되면 태블릿 앱에서 입력합니다.
+1. PC에 Windows 설치 프로그램을 실행하고 관리자 권한을 승인합니다.
+2. [Virtual Display Driver 공식 릴리스](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases)에서 호환되는 서명된 MTT VDD를 설치하고 가상 모니터 수를 1개로 설정합니다. 최초 한 번만 필요합니다.
+3. 태블릿에 Android APK를 설치합니다.
 
-### 3. 연결 방식
+다른 가상 모니터 프로그램(SuperDisplay 등)은 연결 전에 종료하세요. MTT VDD는 DisplaySC 설치 프로그램에 포함되지 않습니다.
 
-| | USB | Wi-Fi / USB 테더링 |
+### 2. 연결 방식 선택
+
+| | Wi-Fi | USB (ADB) |
 | --- | --- | --- |
-| 주소 | `127.0.0.1` | PC의 실제 LAN IPv4 |
-| 준비 | [ADB platform-tools](https://developer.android.com/tools/releases/platform-tools), USB 디버깅 승인 | PC와 태블릿이 통신 가능한 동일 LAN |
-| 연결 | 데이터 케이블, 단일 Android USB 장치 | 개인 네트워크에서 TCP 47800 서버 방화벽 허용 |
+| 준비 | PC와 태블릿이 통신 가능한 동일 LAN | 데이터 케이블, USB 디버깅 승인, [ADB 설치](https://developer.android.com/tools/releases/platform-tools) |
+| 앱에 입력할 주소 | Windows 프로그램에 표시된 PC IP | `127.0.0.1` |
+| 특징 | 무선 사용 가능 | 케이블로 연결, Wi-Fi 불필요 |
 
-USB를 사용할 때는 `adb.exe`가 PATH 또는 Android SDK에 있어야 합니다. 태블릿 RSA 연결 승인창을 승인하세요. Wi-Fi 연결은 신뢰 가능한 LAN에서만 사용하며 공유기 포트 포워딩은 하지 마세요. 영상과 연결 코드는 암호화되지 않습니다.
+USB 테더링을 사용할 경우에는 Windows에서 Wi-Fi / USB 테더링 방식을 선택하고 해당 LAN 주소를 사용합니다.
 
-### 4. 확장 화면 사용 및 종료
+### 3. 실제 연결
 
-태블릿 연결 인증에 성공하면 MTT VDD를 활성화하여 독립 가상 화면을 준비합니다. 최초 연결 시 Windows 설정 → 시스템 → 디스플레이에서 **이 디스플레이 확장**과 위치를 저장해야 할 수 있습니다. 주 화면으로 설정하면 안 됩니다.
+1. PC에서 **DisplaySC**를 실행하고 관리자 권한을 승인합니다.
+2. **가상 모니터 자동 생성 및 제거**를 체크합니다.
+3. 해상도, 주사율, 연결 방식을 선택합니다.
+4. **연결 시작**을 누릅니다.
+5. 태블릿 앱에서 PC 주소와 6자리 연결 코드를 입력하고 연결합니다.
 
-태블릿 앱에서 연결 해제하거나 PC에서 서버 종료하면 가상 화면을 비활성화합니다. 물리 모니터나 GPU 드라이버는 변경하지 않습니다. 강제 종료나 장애로 화면이 남으면 다음 자동 시작에서 정리하거나 장치 관리자에서 MTT VDD만 비활성화하세요.
+첫 연결은 1920×1200 / 60Hz / 40Mbps로 시작하는 것을 권장합니다. 정상 동작을 확인한 후 120Hz로 올려보세요.
 
-수동 모드: 자동 생성 체크를 해제하고 이미 활성화된 독립 가상 화면과 지원 모드를 선택한 뒤 **가상 화면에 적용**을 누르세요.
+### 4. 확장 모니터 사용
+
+연결이 완료되면 Windows 설정 → 시스템 → 디스플레이에서 태블릿 화면의 위치를 배치합니다. 필요한 경우 **이 디스플레이 확장**을 선택하세요. 태블릿을 주 모니터로 지정하지 마세요.
+
+PC 창을 태블릿 화면으로 옮기면 일반 보조 모니터처럼 사용할 수 있습니다.
 
 ## 권장 설정
 
-| 용도 | 해상도 | 목표 Hz / FPS | 비트레이트 |
+| 사용 목적 | 해상도 | 목표 주사율 | 비트레이트 |
 | --- | --- | ---: | ---: |
-| 초기 연결 / 문서 | 1920×1200 | 60 | 25–40 Mbps |
-| **반응성과 부드러움** | **1920×1200** | **120** | **25–40 Mbps** |
-| 고해상도 | 2560×1600 | 60 / 120 | 40–60 Mbps |
-| 최대 해상도 실험 | 2944×1840 | 120 / 144 | 60–80 Mbps |
+| 처음 연결 / 문서 작업 | 1920×1200 | 60Hz | 25–40 Mbps |
+| **부드러운 화면 (추천)** | **1920×1200** | **120Hz** | **25–40 Mbps** |
+| 고해상도 작업 | 2560×1600 | 60 / 120Hz | 40–60 Mbps |
+| 최대 해상도 실험 | 2944×1840 | 120 / 144Hz | 60–80 Mbps |
 
-저지연 파이프라인은 기본 활성화되어 있습니다. 화면 이상 또는 끊김이 발생하면 고급 설정에서 해제하고 다시 연결하세요. 실제 지원 모드는 VDD, 디코더 및 태블릿 디스플레이 능력에 따라 달라집니다. 정적인 화면이나 낮은 프레임의 영상은 120Hz 설정에서도 캡처 FPS가 낮아질 수 있습니다.
+지원되는 해상도와 주사율은 VDD 및 태블릿에 따라 다릅니다. 정적인 화면에서는 전송 FPS가 낮아질 수 있으며 정상적인 동작입니다. 끊김이 심하면 비트레이트와 주사율을 낮추세요.
 
-## GPU 색상 변환 (실험)
+## 일상 사용 및 업데이트
+
+- Windows 창의 **X 또는 최소화** 버튼을 누르면 시스템 트레이로 이동하며 연결이 유지됩니다.
+- 트레이 아이콘을 더블클릭하면 창이 다시 열립니다.
+- **서버 종료** 또는 태블릿 우측 하단 X로 연결을 종료할 수 있습니다. Android 통계는 옆 ≡ 버튼으로 표시하거나 숨깁니다.
+- 프로그램을 완전히 종료하려면 트레이 메뉴의 **프로그램 종료**를 선택합니다.
+- 마지막 연결 방식, 해상도, 주사율, 비트레이트 등의 설정은 자동으로 저장됩니다.
+- 업데이트는 기존 버전을 완전히 종료한 후 새 설치 파일을 같은 위치에 설치하면 됩니다. 제거는 Windows의 설치된 앱에서 가능합니다.
+
+자동 모드에서는 태블릿 연결 종료 시 가상 화면도 비활성화됩니다.
+
+## 문제 해결
+
+| 증상 | 확인할 사항 |
+| --- | --- |
+| 가상 화면이 보이지 않음 | MTT VDD 설치 및 자동 모드, 관리자 권한 확인. 연결 전에는 가상 화면이 없어도 정상 |
+| Wi-Fi 연결 실패 | 같은 LAN인지, 태블릿에 입력한 PC IP와 개인 네트워크 방화벽 확인 |
+| USB 연결 실패 | 데이터 케이블과 USB 디버깅 승인 확인 |
+| 화면이 잘리거나 해상도 적용 실패 | 태블릿 비율에 맞는 지원 해상도 및 Windows 확장 배치 확인 |
+| 화면 끊김 | 비트레이트 및 주사율 낮추기, USB 연결 비교, 고급 설정의 저지연 옵션 비교 |
+| 연결 종료 후 가상 화면이 남음 | 서버를 정상 종료한 뒤 자동 모드 재시작 또는 장치 관리자에서 MTT VDD만 비활성화 |
+
+Wi-Fi 연결은 신뢰할 수 있는 LAN에서만 사용하세요. 영상 및 연결 코드가 암호화되지 않으므로 공유기 포트 포워딩을 통해 인터넷에 노출하지 마세요.
+
+---
+
+## 개발자 가이드
+
+아래는 기술 구조, 성능 측정, 소스 빌드 및 프로젝트 유지보수를 위한 상세 문서입니다.
+
+[![.NET](https://img.shields.io/badge/.NET-8-512BD4)](https://dotnet.microsoft.com/download/dotnet/8.0)
+[![Android](https://img.shields.io/badge/Android-Kotlin-3DDC84)](https://developer.android.com/)
+
+- Windows: C# / .NET 8 / WPF / DXGI Desktop Duplication / D3D11 / Media Foundation
+- Android: Kotlin / MediaCodec / SurfaceView (최소 SDK 26, 대상 SDK 34)
+- 전송: TCP 기반 자체 TDSP v2 프로토콜 / USB ADB reverse / LAN
+- 디스플레이: 호환되는 서명된 MTT VDD, Configuration Manager 기반 장치 제어
+
+### 가상 디스플레이 및 연결 세부 사항
+
+자동 모드는 태블릿 인증 성공 후 MTT VDD를 활성화하고 독립된 화면을 구성합니다. 물리 모니터와 GPU 드라이버에는 상태 변경을 수행하지 않습니다. MTT VDD 최초 식별 후 정확한 장치 인스턴스 및 하드웨어 ID를 다시 검증하며 활성화·비활성화를 수행합니다.
+
+수동 모드에서는 자동 생성 체크를 해제하고 이미 활성화된 독립 가상 화면과 지원 모드를 선택한 뒤 **가상 화면에 적용**을 누릅니다.
+
+- USB: `adb.exe`가 PATH 또는 Android SDK에 있어야 합니다. 단일 USB 장치를 연결하고 태블릿 RSA 승인창을 승인합니다. `adb devices` 결과가 `device`인지 확인합니다.
+- Wi-Fi: PC의 실제 LAN IPv4 주소를 사용하며 개인 네트워크 방화벽에서 TCP 47800을 허용해야 합니다. 설치 프로그램은 방화벽 및 드라이버를 자동 변경하지 않습니다.
+- 저지연 파이프라인은 기본 활성화되어 있습니다. 문제가 발생하면 고급 설정에서 해제한 뒤 다시 연결합니다.
+
+### GPU 색상 변환 (실험)
 
 고급 설정 → 색상 변환 방식에서 **자동 / GPU / CPU**를 선택할 수 있습니다.
 자동 모드는 D3D11 compute shader를 우선 사용하며 초기화나 실행 오류 시 같은 세션에서 CPU 경로로 전환합니다. GPU 강제 모드는 실패를 로그에 기록하고 세션을 종료합니다.
@@ -105,9 +156,8 @@ USB를 사용할 때는 `adb.exe`가 PATH 또는 Android SDK에 있어야 합니
 - 현재는 NV12의 CPU 메모리 읽기 및 MFT 입력 복사가 남아 있어 **완전한 Zero-copy는 아닙니다**.
 - GPU 로그의 읽기 시간에는 셰이더 완료 대기가 포함될 수 있습니다. CPU/GPU 비교는 읽기+변환 합계, 캡처~전송 완료와 실측 FPS를 기준으로 하세요.
 - WARP 소프트웨어 D3D11에서 셰이더 결과와 CPU 변환 결과를 비교하는 테스트: `TabletDisplay.Server.exe --test-gpu` 또는 `./build.ps1 -TestGpu`. 실제 GPU 성능은 별도 측정 필요.
-- Android 연결 종료는 우측 하단 X, 통계는 옆 ≡ 버튼으로 표시하거나 숨길 수 있습니다.
 
-## 실측 성능
+### 실측 성능
 
 사용자 PC와 태블릿에서 2026-12-29에 측정한 서버 로그 기준입니다.
 
@@ -116,11 +166,12 @@ USB를 사용할 때는 `adb.exe`가 PATH 또는 Android SDK에 있어야 합니
 | RTX 4070 SUPER / Windows 11 + Lenovo Xiaoxin Pad Pro 12.7 (2025) | 자동 가상 모니터 연결 확인 |
 | 1920×1200 / 120Hz, TestUFO로 화면 갱신 | PC 캡처·입력·전송 각 약 119.9 FPS |
 | 저지연 파이프라인 | 캡처→전송 호출 완료 약 8.2–8.9ms, 관측 구간 원본 교체 0장 |
+| GPU 색상 변환 개선 후 마우스 움직임 | 갱신이 충분한 구간에서 약 120FPS, PC 캡처→전송 호출 완료 약 4.2–4.4ms |
 | Wi-Fi 직접 ping 30회 | 평균 5ms, 최대 10ms, 손실 0% |
 
 이는 특정 환경에서 측정한 결과로 모든 장치에서 동일한 성능을 보장하지 않습니다. **PC 전송 FPS와 태블릿 실제 표시 FPS는 다르며**, PC 처리 시간과 ping은 종단 간 화면 지연을 의미하지 않습니다. 태블릿 출력과 실제 화면 지연은 추가 측정이 필요합니다.
 
-## 동작 구조
+### 동작 구조
 
 ```mermaid
 flowchart LR
@@ -136,7 +187,7 @@ flowchart LR
 
 NVIDIA 하드웨어 인코딩은 Media Foundation을 경유하며 NVENC SDK를 직접 사용하는 것은 아닙니다. 실제 하드웨어 인코더는 서버 로그 및 GPU Video Encode 사용률로 확인하세요.
 
-## 소스에서 빌드
+### 소스에서 빌드
 
 Windows PowerShell에서 다음을 실행합니다.
 
@@ -172,20 +223,28 @@ Start-Process ".\dist\pc\TabletDisplay.exe" -Verb RunAs
 
 기존 클론은 `git pull --ff-only` 후 다시 빌드하면 됩니다. Android Studio에서 `android/` 프로젝트를 열어 APK만 빌드할 수도 있습니다. Linux 교차 빌드 스크립트는 `./build.sh --android`입니다.
 
-## 문제 해결
+### 설치 프로그램 및 배포
 
-| 증상 | 확인 |
+- 설치 프로그램: Inno Setup, Windows 11 x64, .NET 8 self-contained.
+- 기본 설치 경로: `C:\Program Files\DisplaySC`.
+- 시작 메뉴와 선택적인 바탕 화면 바로 가기를 생성합니다.
+- GitHub Actions에서 Windows / Android 빌드, WARP 변환 테스트 및 설치 → 서버 테스트 → 제거 검증을 수행합니다.
+- 릴리스 버전은 `installer/version.txt`에서 관리하며 의도적인 릴리스 커밋이 main에 올라가고 빌드가 성공하면 Releases에 EXE, APK, SHA256SUMS.txt가 등록됩니다.
+- 개발용 포터블 빌드는 [GitHub Actions](https://github.com/SyunChann/DisplaySC/actions/workflows/build.yml)의 artifact를 이용할 수 있습니다. 포터블 빌드에서는 .NET 8 Desktop Runtime이 별도로 필요합니다.
+
+### 설정 및 로그
+
+| 항목 | 위치 |
 | --- | --- |
-| 가상 화면 없음 | 자동 모드인지, MTT VDD 설치 및 관리자 실행 여부 확인. 대기 상태에는 화면이 없어도 정상 |
-| 해상도 적용 실패 | 해당 VDD가 선택 모드를 지원하는지 확인. Windows 확장 배치 확인 |
-| USB 연결 실패 | `adb devices` 실행, `unauthorized`가 아닌 `device` 상태인지 확인 |
-| Wi-Fi 연결 실패 | 같은 LAN인지, 올바른 PC IP 및 개인 네트워크 방화벽 확인 |
-| 끊김 / 낮은 FPS | 화면 갱신 테스트, 비트레이트 조정, USB 비교, 저지연 옵션 A/B 테스트 |
-| 화면이 남음 | 정상 서버 종료 후 다음 자동 시작 또는 장치 관리자에서 MTT VDD 비활성화 |
+| 사용자 연결 설정 | `%LOCALAPPDATA%\DisplaySC\settings.json` |
+| 서버 파일 로그 | `%LOCALAPPDATA%\DisplaySC\server.log` |
+| 실행 로그 | Windows 관리창 → 실행 로그 |
 
-관리창에서 **실행 로그**를 펼치면 상세 로그를 확인할 수 있습니다. 서버 파일 로그는 `%LOCALAPPDATA%\DisplaySC\server.log`에 기록됩니다.
+저장 대상: 연결 방식, LAN 주소, 해상도/Hz, 비트레이트, 자동 모니터 및 변환 모드. 연결 코드는 매 서버 실행마다 새로 생성하며 저장하지 않습니다. 프로그램을 제거해도 개인 설정은 보존됩니다.
 
-## 제한 및 개발 방향
+v0.3.1부터 가상 모니터 비활성화 소요 시간과 서버 종료 대기 시간을 로그에 기록합니다. 실제 기기에서의 종료 시간은 추가 측정이 필요합니다.
+
+### 제한 및 개발 방향
 
 - 별도 서명된 VDD 설치 필요. 자체 IddCx 드라이버 소스는 아직 실험 단계이며 설치 대상이 아님.
 - 물리·주·복제 화면은 전송하지 않음. MTT 이외의 VDD는 호환 여부가 다를 수 있음.
