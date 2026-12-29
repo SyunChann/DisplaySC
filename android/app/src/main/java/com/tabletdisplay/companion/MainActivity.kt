@@ -7,6 +7,8 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
 import android.text.InputType
 import android.view.*
 import android.widget.*
@@ -16,6 +18,7 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
@@ -31,6 +34,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var code: EditText
     private lateinit var status: TextView
     private lateinit var disconnect: Button
+    private lateinit var lowLatencyOutput: CheckBox
     @Volatile private var active: Session? = null
     @Volatile private var surfaceReady = false
     private val prefs by lazy { getSharedPreferences("tabletdisplay", Context.MODE_PRIVATE) }
@@ -39,7 +43,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         @Volatile var stopped = false
         fun close() { stopped = true; try { socket.close() } catch (_: Exception) {} }
     }
-    private data class Packet(val data: ByteArray, val pts: Long, val key: Boolean)
+    private data class Packet(val data: ByteArray, val pts: Long, val key: Boolean, val receivedNs: Long)
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -55,11 +59,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         ip = EditText(this).apply { hint = "PC IPv4 주소"; setSingleLine(); setText(prefs.getString("pc_ip", "127.0.0.1")); setTextColor(Color.WHITE) }
         code = EditText(this).apply { hint = "PC 연결 코드 6자리"; inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD; setSingleLine(); setTextColor(Color.WHITE) }
         status = TextView(this).apply { setTextColor(Color.LTGRAY) }
+        lowLatencyOutput = CheckBox(this).apply { text = "저지연 출력 (밀린 디코딩 화면만 교체)"; setTextColor(Color.WHITE); isChecked = prefs.getBoolean("low_latency_output", true) }
         panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(16), dp(24), dp(16)); setBackgroundColor(Color.rgb(16,24,39))
             addView(TextView(this@MainActivity).apply { text = "DisplaySC"; textSize = 30f; setTextColor(Color.WHITE) })
             addView(TextView(this@MainActivity).apply { text = "태블릿 전용 확장 모니터\nUSB: 127.0.0.1  /  Wi-Fi: PC에 표시된 주소"; setTextColor(Color.LTGRAY) })
-            addView(ip); addView(code)
+            addView(ip); addView(code); addView(lowLatencyOutput)
             addView(Button(this@MainActivity).apply { text = "연결"; setOnClickListener { connect() } })
             addView(status)
         }
@@ -73,12 +78,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (!surfaceReady || active != null) return
         val address = ip.text.toString().trim(); val token = code.text.toString().trim()
         if (address.split('.').let { it.size != 4 || it.any { x -> x.toIntOrNull()?.let { n -> n !in 0..255 } ?: true } } || !Regex("[0-9]{6}").matches(token)) { status.text = "IPv4 주소와 6자리 코드를 입력하세요."; return }
-        prefs.edit().putString("pc_ip", address).apply()
+        val lowLatency = lowLatencyOutput.isChecked
+        prefs.edit().putString("pc_ip", address).putBoolean("low_latency_output", lowLatency).apply()
         val session = Session(); active = session
         panel.visibility = View.GONE; stats.visibility = View.VISIBLE; stats.text = "연결 중…"; disconnect.visibility = View.VISIBLE
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-        thread(name = "DisplaySC-decoder") { stream(session, address, token) }
+        thread(name = "DisplaySC-decoder") { stream(session, address, token, lowLatency) }
     }
     private fun stop(message: String) {
         val session = active
@@ -107,10 +113,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             if (scale > 0) surfaceView.layoutParams = FrameLayout.LayoutParams((width * scale).toInt(), (height * scale).toInt(), Gravity.CENTER)
         }
     }
-    private fun stream(s: Session, address: String, token: String) {
+    private fun stream(s: Session, address: String, token: String, lowLatency: Boolean) {
         var codec: MediaCodec? = null
         var failure = "연결이 종료되었습니다."
         var reader: Thread? = null
+        var renderThread: HandlerThread? = null
         val queue = ArrayBlockingQueue<Packet>(4)
         val received = AtomicLong(); val bytes = AtomicLong()
         val readerError = java.util.concurrent.atomic.AtomicReference<String?>(null)
@@ -139,13 +146,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                         val data = ByteArray(length); input.readFully(data)
                         received.incrementAndGet(); bytes.addAndGet(13L + length)
                         // Do not discard H.264 predictive frames when the decoder is busy.
-                        while (!s.stopped && !queue.offer(Packet(data, pts, key), 100, TimeUnit.MILLISECONDS)) {}
+                        val packet = Packet(data, pts, key, System.nanoTime())
+                        while (!s.stopped && !queue.offer(packet, 100, TimeUnit.MILLISECONDS)) {}
                     }
                 } catch (e: Exception) { if (!s.stopped) readerError.set("네트워크 종료: " + e.message); s.close() }
             }
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 8_000_000)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                if (lowLatency) {
+                    setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    setFloat(MediaFormat.KEY_OPERATING_RATE, fps.toFloat())
+                }
                 if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
             var first: Packet? = null
@@ -159,37 +171,109 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             val csd = parameterSets(first.data)
             csd[7]?.let { format.setByteBuffer("csd-0", ByteBuffer.wrap(it)) }
             csd[8]?.let { format.setByteBuffer("csd-1", ByteBuffer.wrap(it)) }
-            codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            codec.configure(format, surfaceView.holder.surface, null, 0); codec.start()
+            val decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            codec = decoder
+            // Only decoded outputs are eligible for replacement; compressed H.264 is never discarded.
+            val receivedAt = LinkedHashMap<Long, Long>()
+            val waitingForSurface = ConcurrentHashMap<Long, Long>()
+            val surfaceFrames = AtomicLong()
+            val surfaceLock = Any()
+            var surfaceSamples = 0L
+            var surfaceNs = 0L
+            val callbackThread = HandlerThread("DisplaySC-render-stats").apply { start() }
+            renderThread = callbackThread
+            decoder.configure(format, surfaceView.holder.surface, null, 0)
+            decoder.setOnFrameRenderedListener({ _, pts, nanoTime ->
+                surfaceFrames.incrementAndGet()
+                val arrival = waitingForSurface.remove(pts)
+                if (arrival != null && nanoTime >= arrival) {
+                    synchronized(surfaceLock) { surfaceNs += nanoTime - arrival; surfaceSamples++ }
+                }
+            }, Handler(callbackThread.looper))
+            decoder.start()
+            val decoderName = decoder.name
             val info = MediaCodec.BufferInfo()
             var pending: Packet? = first
-            var rendered = 0L; var lastRendered = 0L; var lastReceived = 0L; var lastBytes = 0L; var last = System.nanoTime()
+            var decoded = 0L; var presented = 0L; var dropped = 0L
+            var lastDecoded = 0L; var lastPresented = 0L; var lastSurface = 0L; var lastDropped = 0L
+            var lastReceived = 0L; var lastBytes = 0L; var last = System.nanoTime()
+            var inputNs = 0L; var inputSamples = 0L; var outputNs = 0L; var outputSamples = 0L
+            var lastSurfaceNs = 0L; var lastSurfaceSamples = 0L
+            var peakQueue = 0
+            fun present(index: Int, pts: Long, arrival: Long?) {
+                if (arrival != null) waitingForSurface[pts] = arrival
+                // Use the tablet's monotonic clock, not the sender-relative PTS, for SurfaceView VSYNC.
+                if (lowLatency) decoder.releaseOutputBuffer(index, System.nanoTime())
+                else decoder.releaseOutputBuffer(index, true)
+                presented++
+            }
+            fun drain() {
+                var newest = -1
+                var newestPts = 0L
+                var newestArrival: Long? = null
+                while (true) {
+                    val index = decoder.dequeueOutputBuffer(info, 0)
+                    if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
+                    if (index < 0) break
+                    val render = info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
+                    if (!render) { decoder.releaseOutputBuffer(index, false); continue }
+                    val pts = info.presentationTimeUs
+                    val arrival = receivedAt.remove(pts)
+                    decoded++
+                    if (arrival != null) {
+                        outputNs += (System.nanoTime() - arrival).coerceAtLeast(0)
+                        outputSamples++
+                    }
+                    if (!lowLatency) { present(index, pts, arrival); continue }
+                    if (newest >= 0) {
+                        // Decoder already decoded this frame; dropping only its presentation preserves references.
+                        decoder.releaseOutputBuffer(newest, false)
+                        dropped++
+                    }
+                    newest = index; newestPts = pts; newestArrival = arrival
+                }
+                if (newest >= 0) present(newest, newestPts, newestArrival)
+            }
             while (!s.stopped) {
-                if (pending == null) pending = queue.poll(2, TimeUnit.MILLISECONDS)
+                if (lowLatency) drain()
+                if (pending == null) pending = queue.poll(if (lowLatency) 1L else 2L, TimeUnit.MILLISECONDS)
                 val packet = pending
+                peakQueue = maxOf(peakQueue, queue.size + if (packet != null) 1 else 0)
                 if (packet != null) {
-                    val index = codec.dequeueInputBuffer(1000)
+                    val index = decoder.dequeueInputBuffer(1000)
                     if (index >= 0) {
-                        val buffer = codec.getInputBuffer(index) ?: error("디코더 입력 버퍼 없음")
+                        val buffer = decoder.getInputBuffer(index) ?: error("디코더 입력 버퍼 없음")
                         buffer.clear(); require(buffer.remaining() >= packet.data.size) { "디코더 입력 용량 부족" }
                         buffer.put(packet.data)
-                        codec.queueInputBuffer(index, 0, packet.data.size, packet.pts, 0)
+                        receivedAt[packet.pts] = packet.receivedNs
+                        inputNs += (System.nanoTime() - packet.receivedNs).coerceAtLeast(0)
+                        inputSamples++
+                        decoder.queueInputBuffer(index, 0, packet.data.size, packet.pts, 0)
                         pending = null
                     }
                 }
-                while (true) {
-                    val index = codec.dequeueOutputBuffer(info, 0)
-                    if (index < 0) break
-                    val render = info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
-                    codec.releaseOutputBuffer(index, render)
-                    if (render) rendered++
-                }
+                drain()
                 val now = System.nanoTime(); val sec = (now - last) / 1e9
                 if (sec >= 1.0) {
                     val r = received.get(); val b = bytes.get()
-                    val line = "%dx%d @%d 목표 | 수신 %.1f / 출력 %.1f FPS | %.1f Mbps | 대기 %d".format(width, height, fps, (r-lastReceived)/sec, (rendered-lastRendered)/sec, (b-lastBytes)*8/sec/1e6, queue.size)
-                    runOnUiThread { if (active === s && !s.stopped) stats.text = line }
-                    last = now; lastReceived = r; lastRendered = rendered; lastBytes = b
+                    val sr = surfaceFrames.get(); val (ss, sn) = synchronized(surfaceLock) { surfaceSamples to surfaceNs }
+                    val localSurface = if (ss > lastSurfaceSamples) "%.1fms".format((sn-lastSurfaceNs)/1e6/(ss-lastSurfaceSamples)) else "--"
+                    val inputDelay = if (inputSamples > 0) "%.1fms".format(inputNs/1e6/inputSamples) else "--"
+                    val outputDelay = if (outputSamples > 0) "%.1fms".format(outputNs/1e6/outputSamples) else "--"
+                    val line = "%dx%d @%d 목표 | 수신 %.1f / 디코드 %.1f / 제출 %.1f FPS\nSurface 콜백 %.1f FPS | %.1f Mbps | 대기 최대 %d | 출력 교체 %d\n수신→입력 %s / 디코드 %s / Surface %s".format(width, height, fps, (r-lastReceived)/sec, (decoded-lastDecoded)/sec, (presented-lastPresented)/sec, (sr-lastSurface)/sec, (b-lastBytes)*8/sec/1e6, peakQueue, dropped-lastDropped, inputDelay, outputDelay, localSurface)
+                    runOnUiThread {
+                        if (active === s && !s.stopped) {
+                            @Suppress("DEPRECATION")
+                            val hz = windowManager.defaultDisplay.refreshRate
+                            stats.text = line + "\n패널 %.1fHz | %s".format(hz, decoderName)
+                        }
+                    }
+                    // Bound metrics only; never evict actual queued frames.
+                    receivedAt.entries.removeAll { now - it.value > 5_000_000_000L }
+                    waitingForSurface.entries.removeIf { now - it.value > 5_000_000_000L }
+                    last = now; lastReceived = r; lastBytes = b; lastDecoded = decoded; lastPresented = presented
+                    lastSurface = sr; lastDropped = dropped; lastSurfaceNs = sn; lastSurfaceSamples = ss
+                    inputNs = 0; inputSamples = 0; outputNs = 0; outputSamples = 0; peakQueue = 0
                 }
             }
             failure = readerError.get() ?: failure
@@ -200,6 +284,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             try { reader?.join(500) } catch (_: Exception) {}
             try { codec?.stop() } catch (_: Exception) {}
             try { codec?.release() } catch (_: Exception) {}
+            renderThread?.quitSafely()
+            try { renderThread?.join(500) } catch (_: Exception) {}
             runOnUiThread { if (active === s) { active = null; if (!isDestroyed) restore(failure) } }
         }
     }
