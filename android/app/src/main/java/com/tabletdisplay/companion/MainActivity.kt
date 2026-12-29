@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.text.InputType
 import android.view.*
+import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import java.io.DataInputStream
 import java.net.InetSocketAddress
@@ -27,6 +28,7 @@ import kotlin.math.min
 
 class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var surfaceView: SurfaceView
+    private lateinit var videoCover: View
     private lateinit var root: FrameLayout
     private lateinit var stats: TextView
     private lateinit var panel: LinearLayout
@@ -48,10 +50,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK); isFocusableInTouchMode = true }
         surfaceView = SurfaceView(this)
         surfaceView.holder.addCallback(this)
         root.addView(surfaceView, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        // SurfaceView may retain its last video buffer after the decoder stops.
+        // Cover it while idle/connecting; do not destroy the Surface used by a live decoder.
+        videoCover = View(this).apply { setBackgroundColor(Color.BLACK); visibility = View.VISIBLE }
+        root.addView(videoCover, FrameLayout.LayoutParams(-1, -1))
         stats = TextView(this).apply { setTextColor(Color.WHITE); textSize = 14f; setBackgroundColor(0x99000000.toInt()); setPadding(dp(12), dp(8), dp(12), dp(8)); visibility = View.GONE }
         root.addView(stats, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
         disconnect = Button(this).apply { text = "연결 종료"; visibility = View.GONE; setOnClickListener { stop("연결을 종료했습니다.") } }
@@ -70,10 +76,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         root.addView(panel, FrameLayout.LayoutParams(min(resources.displayMetrics.widthPixels, dp(540)), -2, Gravity.CENTER))
         setContentView(root)
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        root.requestFocus()
     }
     override fun surfaceCreated(holder: SurfaceHolder) { surfaceReady = true }
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
     override fun surfaceDestroyed(holder: SurfaceHolder) { surfaceReady = false; stop("화면 연결이 종료되었습니다.") }
+    private fun hideKeyboard() {
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(root.windowToken, 0)
+        if (Build.VERSION.SDK_INT >= 30) window.insetsController?.hide(WindowInsets.Type.ime())
+        ip.clearFocus(); code.clearFocus(); root.requestFocus()
+    }
     private fun connect() {
         if (!surfaceReady || active != null) return
         val address = ip.text.toString().trim(); val token = code.text.toString().trim()
@@ -81,6 +94,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val lowLatency = lowLatencyOutput.isChecked
         prefs.edit().putString("pc_ip", address).putBoolean("low_latency_output", lowLatency).apply()
         val session = Session(); active = session
+        hideKeyboard()
+        videoCover.visibility = View.VISIBLE
         panel.visibility = View.GONE; stats.visibility = View.VISIBLE; stats.text = "연결 중…"; disconnect.visibility = View.VISIBLE
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
@@ -90,11 +105,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val session = active
         session?.close()
         if (session == null) return
+        videoCover.visibility = View.VISIBLE
         stats.text = message
         // Wait for worker finalization before allowing another decoder on the same Surface.
     }
     @Suppress("DEPRECATION")
     private fun restore(message: String) {
+        videoCover.visibility = View.VISIBLE
+        hideKeyboard()
         panel.visibility = View.VISIBLE; status.text = message; stats.visibility = View.GONE; disconnect.visibility = View.GONE
         window.decorView.systemUiVisibility = 0
         window.attributes = window.attributes.apply { preferredDisplayModeId = 0 }
@@ -177,6 +195,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             val receivedAt = LinkedHashMap<Long, Long>()
             val waitingForSurface = ConcurrentHashMap<Long, Long>()
             val surfaceFrames = AtomicLong()
+            val firstRender = java.util.concurrent.atomic.AtomicBoolean(false)
             val surfaceLock = Any()
             var surfaceSamples = 0L
             var surfaceNs = 0L
@@ -185,6 +204,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             decoder.configure(format, surfaceView.holder.surface, null, 0)
             decoder.setOnFrameRenderedListener({ _, pts, nanoTime ->
                 surfaceFrames.incrementAndGet()
+                if (firstRender.compareAndSet(false, true)) runOnUiThread {
+                    if (active === s && !s.stopped) videoCover.visibility = View.GONE
+                }
                 val arrival = waitingForSurface.remove(pts)
                 if (arrival != null && nanoTime >= arrival) {
                     synchronized(surfaceLock) { surfaceNs += nanoTime - arrival; surfaceSamples++ }
@@ -206,6 +228,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 if (lowLatency) decoder.releaseOutputBuffer(index, System.nanoTime())
                 else decoder.releaseOutputBuffer(index, true)
                 presented++
+                // Some codecs batch or omit frame callbacks. Uncover after a successful first submission
+                // with a short grace period if no callback has arrived; never uncover an ended session.
+                if (presented == 1L) root.postDelayed({
+                    if (active === s && !s.stopped) videoCover.visibility = View.GONE
+                }, 250)
             }
             fun drain() {
                 var newest = -1
