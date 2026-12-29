@@ -81,7 +81,7 @@ internal static partial class Program
             producer = Task.Factory.StartNew(() =>
             {
                 // DXGI context exclusively belongs to this worker.
-                using var capture = new DesktopCapture(display);
+                using var capture = new DesktopCapture(display, opt.Conversion);
                 long interval = Stopwatch.Frequency / opt.Fps;
                 long next = Stopwatch.GetTimestamp();
                 long lastTopology = 0;
@@ -104,22 +104,13 @@ internal static partial class Program
                     bool published = false;
                     try
                     {
-                        if (!capture.TryCaptureBgra(out IntPtr bgra, out int stride, out int w, out int h, 8))
+                        if (!capture.TryCaptureNv12(buffer, width, height, 8))
                             continue;
                         long pts = (capture.LastAcquiredTick - start) * 1_000_000 / Stopwatch.Frequency;
-                        // No catch-up bursts if capture is slow or the desktop was idle.
                         next = Math.Max(next + interval, capture.LastAcquiredTick);
-                        long conversion = Stopwatch.GetTimestamp();
-                        try
-                        {
-                            if (w != width || h != height)
-                                throw new InvalidOperationException("디스플레이 해상도가 변경되었습니다.");
-                            unsafe { BgraToNv12((byte*)bgra, stride, w, h, buffer, width, height); }
-                        }
-                        finally { capture.ReleaseMapped(); }
                         Interlocked.Add(ref captureStats.AcquireUs, (long)(capture.LastAcquireMs * 1000));
                         Interlocked.Add(ref captureStats.ReadbackUs, (long)(capture.LastReadbackMs * 1000));
-                        Interlocked.Add(ref captureStats.ConvertUs, (Stopwatch.GetTimestamp() - conversion) * 1_000_000 / Stopwatch.Frequency);
+                        Interlocked.Add(ref captureStats.ConvertUs, (long)(capture.LastConversionMs * 1000));
                         Interlocked.Increment(ref captureStats.Captured);
                         mailbox.Publish(new RawFrame(buffer, pts));
                         published = true;

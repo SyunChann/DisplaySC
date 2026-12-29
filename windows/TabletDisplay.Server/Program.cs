@@ -26,6 +26,7 @@ internal sealed class Options
     public int Height = 0;
     public bool ListOnly = false;
     public bool AutoDisplay = false;
+    public ConversionMode Conversion = ConversionMode.Auto;
     public bool Serial = Environment.GetEnvironmentVariable("DISPLAYSC_SERIAL") == "1";
 
     public static Options Parse(string[] args)
@@ -46,9 +47,14 @@ internal sealed class Options
                 case "--height": o.Height = int.Parse(Next()); break;
                 case "--list": o.ListOnly = true; break;
                 case "--auto-display": o.AutoDisplay = true; break;
+                case "--conversion":
+                    o.Conversion = Next().ToLowerInvariant() switch {
+                        "auto" => ConversionMode.Auto, "gpu" => ConversionMode.Gpu, "cpu" => ConversionMode.Cpu,
+                        _ => throw new ArgumentException("변환 모드는 auto/gpu/cpu 중 하나입니다.")
+                    }; break;
                 case "--serial": o.Serial = true; break;
                 case "--help":
-                    Console.WriteLine("사용법: TabletDisplay.Server [--list] [--source GDI이름 | --display N] [--bind IPv4] [--fps 1..144] [--port 47800] [--bitrate Mbps] [--width W --height H] [--serial] [--auto-display --width W --height H]");
+                    Console.WriteLine("사용법: TabletDisplay.Server [--list] [--source GDI이름 | --display N] [--bind IPv4] [--fps 1..144] [--port 47800] [--bitrate Mbps] [--width W --height H] [--serial] [--conversion auto|gpu|cpu] [--auto-display --width W --height H]");
                     Environment.Exit(0); break;
                 default: throw new ArgumentException($"알 수 없는 옵션: {args[i]} (--help 참고)");
             }
@@ -83,6 +89,7 @@ internal static partial class Program
         ServerLog.Info($"TabletDisplay.Server 시작 (인자: {string.Join(' ', args)}), 로그: {ServerLog.FilePath}");
         try
         {
+            if (args.Length == 1 && args[0] == "--test-gpu") { GpuNv12Converter.SelfTest(); return 0; }
             return await RunAsync(args);
         }
         catch (Exception ex)
@@ -275,7 +282,7 @@ internal static partial class Program
     private static async Task StreamToClientAsync(TcpClient client, DisplayInfo display, int outW, int outH, Options opt, CancellationToken ct)
     {
         ServerLog.Info($"세션 시작: 캡처 {display.Describe()} -> {outW}x{outH} @{opt.Fps}fps");
-        using var capture = new DesktopCapture(display);
+        using var capture = new DesktopCapture(display, opt.Conversion);
         ServerLog.Info("DXGI 캡처 초기화 완료");
         using var encoder = new H264Encoder(outW, outH, opt.Fps, opt.BitrateMbps * 1_000_000);
         ServerLog.Info($"인코더: {encoder.Description}");
@@ -335,7 +342,7 @@ internal static partial class Program
             nextTick = Math.Max(nextTick + frameIntervalTicks, Stopwatch.GetTimestamp());
 
             var capSw = Stopwatch.StartNew();
-            bool got = capture.TryCaptureBgra(out IntPtr bgra, out int stride, out int capW, out int capH, timeoutMs: 100);
+            bool got = capture.TryCaptureNv12(nv12, outW, outH, timeoutMs: 100);
             if (!got)
             {
                 if (client.Client.Poll(0, SelectMode.SelectRead) && client.Available == 0) break;
@@ -346,15 +353,8 @@ internal static partial class Program
             stats.Captured++;
             stats.AcquireMsTotal += capture.LastAcquireMs;
             stats.ReadbackMsTotal += capture.LastReadbackMs;
-            var convertSw = Stopwatch.StartNew();
-            try
-            {
-                if (capW != outW || capH != outH) throw new InvalidOperationException("실제 디스플레이 해상도가 변경되었습니다. 서버를 재시작하세요.");
-                unsafe { BgraToNv12((byte*)bgra, stride, capW, capH, nv12, outW, outH); }
-            }
-            finally { capture.ReleaseMapped(); }
             capSw.Stop();
-            stats.ConvertMsTotal += convertSw.Elapsed.TotalMilliseconds;
+            stats.ConvertMsTotal += capture.LastConversionMs;
 
             var encSw = Stopwatch.StartNew();
             long ptsUs = (Stopwatch.GetTimestamp() - startTick) * 1_000_000 / Stopwatch.Frequency;
@@ -373,7 +373,7 @@ internal static partial class Program
 
     // BGRA -> NV12, BT.601 limited range. Native-size capture only.
     // Process two rows / two pixels together and avoid per-pixel scaling divisions.
-    private static unsafe void BgraToNv12(byte* src, int stride, int sw, int sh, byte[] dst, int dw, int dh)
+    internal static unsafe void BgraToNv12(byte* src, int stride, int sw, int sh, byte[] dst, int dw, int dh)
     {
         if (src == null || sw != dw || sh != dh || dw < 2 || dh < 2 || (dw & 1) != 0 || (dh & 1) != 0 ||
             stride < dw * 4 || dst.Length != checked(dw * dh * 3 / 2))
@@ -444,6 +444,11 @@ internal sealed class DesktopCapture : IDisposable
     private readonly ID3D11DeviceContext _context;
     private readonly IDXGIOutputDuplication _duplication;
     private ID3D11Texture2D? _staging;
+    private GpuNv12Converter? _gpu;
+    private readonly ConversionMode _conversion;
+    private bool _gpuFailed;
+    private bool _loggedMode;
+    public double LastConversionMs { get; private set; }
     private bool _mapped;
     private bool _frameHeld;
     public double LastAcquireMs { get; private set; }
@@ -455,8 +460,9 @@ internal sealed class DesktopCapture : IDisposable
     private int _cursorX, _cursorY;
     private bool _cursorVisible;
 
-    public DesktopCapture(DisplayInfo display)
+    public DesktopCapture(DisplayInfo display, ConversionMode conversion = ConversionMode.Cpu)
     {
+        _conversion = conversion;
         var hr = D3D11.D3D11CreateDevice(display.Adapter, DriverType.Unknown,
             DeviceCreationFlags.BgraSupport, new[] { FeatureLevel.Level_11_0 },
             out _device, out _context);
@@ -474,7 +480,27 @@ internal sealed class DesktopCapture : IDisposable
         }
     }
 
-    public bool TryCaptureBgra(out IntPtr data, out int stride, out int width, out int height, int timeoutMs)
+    // Both paths preserve the DXGI cursor and transmit the same packed NV12 format.
+    public bool TryCaptureNv12(byte[] destination, int expectedW, int expectedH, int timeoutMs)
+    {
+        try
+        {
+            if (!TryCaptureCore(out IntPtr bgra, out int stride, out int w, out int h, timeoutMs, destination))
+                return false;
+            if (w != expectedW || h != expectedH)
+                throw new InvalidOperationException("실제 디스플레이 해상도가 변경되었습니다. 서버를 재시작하세요.");
+            if (bgra != IntPtr.Zero)
+            {
+                var sw = Stopwatch.StartNew();
+                unsafe { Program.BgraToNv12((byte*)bgra, stride, w, h, destination, expectedW, expectedH); }
+                LastConversionMs = sw.Elapsed.TotalMilliseconds;
+            }
+            return true;
+        }
+        finally { ReleaseMapped(); }
+    }
+
+    private bool TryCaptureCore(out IntPtr data, out int stride, out int width, out int height, int timeoutMs, byte[] destination)
     {
         data = IntPtr.Zero; stride = 0; width = 0; height = 0;
         var acquireSw = Stopwatch.StartNew();
@@ -496,6 +522,27 @@ internal sealed class DesktopCapture : IDisposable
         using var texture = resource.QueryInterface<ID3D11Texture2D>();
         resource.Dispose();
         var desc = texture.Description;
+        if (_conversion != ConversionMode.Cpu && !_gpuFailed)
+        {
+            try
+            {
+                _gpu ??= new GpuNv12Converter(_device, _context, (int)desc.Width, (int)desc.Height);
+                _gpu.Convert(texture, destination, _cursorShape, _cursorX, _cursorY, (int)_cursorInfo.Width,
+                    (int)_cursorInfo.Height, (int)_cursorInfo.Pitch, (int)_cursorInfo.Type, _cursorVisible);
+                width = (int)desc.Width; height = (int)desc.Height;
+                LastReadbackMs = _gpu.LastReadbackMs;
+                LastConversionMs = Math.Max(0, readbackSw.Elapsed.TotalMilliseconds - LastReadbackMs);
+                if (!_loggedMode) { ServerLog.Info("색상 변환: GPU compute / NV12 readback (인코더는 CPU 메모리 입력)"); _loggedMode = true; }
+                return true;
+            }
+            catch (Exception ex) when (_conversion == ConversionMode.Auto)
+            {
+                _gpu?.Dispose(); _gpu = null; _gpuFailed = true; _loggedMode = false;
+                ServerLog.Warn("GPU 변환 실패, CPU로 자동 전환: " + ex.Message);
+                readbackSw.Restart();
+            }
+        }
+        if (!_loggedMode) { ServerLog.Info("색상 변환: CPU BGRA→NV12"); _loggedMode = true; }
         if (_staging == null || _staging.Description.Width != desc.Width || _staging.Description.Height != desc.Height)
         {
             _staging?.Dispose();
@@ -638,6 +685,7 @@ internal sealed class DesktopCapture : IDisposable
     public void Dispose()
     {
         ReleaseMapped();
+        _gpu?.Dispose();
         _staging?.Dispose();
         _duplication.Dispose();
         _context.Dispose();

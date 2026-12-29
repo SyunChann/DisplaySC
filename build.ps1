@@ -1,10 +1,14 @@
-param([switch]$Android)
+param([switch]$Android, [switch]$TestGpu)
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 dotnet publish windows/TabletDisplay.Manager -c Release -r win-x64 --self-contained false -o dist/pc
 if ($LASTEXITCODE -ne 0) { throw "Manager build failed" }
 dotnet publish windows/TabletDisplay.Server -c Release -r win-x64 --self-contained false -o dist/pc/server
 if ($LASTEXITCODE -ne 0) { throw "Server build failed" }
+if ($TestGpu -or $env:GITHUB_ACTIONS -eq 'true') {
+    & .\dist\pc\server\TabletDisplay.Server.exe --test-gpu
+    if ($LASTEXITCODE -ne 0) { throw "GPU shader correctness test failed" }
+}
 if ($Android) {
     Push-Location android
     try {

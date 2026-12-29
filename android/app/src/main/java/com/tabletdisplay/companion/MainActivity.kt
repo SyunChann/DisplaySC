@@ -15,6 +15,9 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import java.io.DataInputStream
 import java.net.InetSocketAddress
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.io.EOFException
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -35,14 +38,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var ip: EditText
     private lateinit var code: EditText
     private lateinit var status: TextView
-    private lateinit var disconnect: Button
+    private lateinit var disconnect: TextView
+    private lateinit var statsToggle: TextView
+    private var statsExpanded = false
+    private var hasVideo = false
     private lateinit var lowLatencyOutput: CheckBox
     @Volatile private var active: Session? = null
     @Volatile private var surfaceReady = false
+    private var videoWidth = 0
+    private var videoHeight = 0
     private val prefs by lazy { getSharedPreferences("tabletdisplay", Context.MODE_PRIVATE) }
 
     private class Session(val socket: Socket = Socket()) {
         @Volatile var stopped = false
+        @Volatile var stopReason: String? = null
         fun close() { stopped = true; try { socket.close() } catch (_: Exception) {} }
     }
     private data class Packet(val data: ByteArray, val pts: Long, val key: Boolean, val receivedNs: Long)
@@ -60,8 +69,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         root.addView(videoCover, FrameLayout.LayoutParams(-1, -1))
         stats = TextView(this).apply { setTextColor(Color.WHITE); textSize = 14f; setBackgroundColor(0x99000000.toInt()); setPadding(dp(12), dp(8), dp(12), dp(8)); visibility = View.GONE }
         root.addView(stats, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
-        disconnect = Button(this).apply { text = "연결 종료"; visibility = View.GONE; setOnClickListener { stop("연결을 종료했습니다.") } }
-        root.addView(disconnect, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END))
+        fun overlayButton(label: String, description: String, click: () -> Unit) = TextView(this).apply {
+            text = label; textSize = 18f; gravity = Gravity.CENTER; setTextColor(Color.WHITE)
+            contentDescription = description; isClickable = true; isFocusable = true
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0x880B1627.toInt()); cornerRadius = dp(18).toFloat()
+            }
+            visibility = View.GONE; setOnClickListener { click() }
+        }
+        disconnect = overlayButton("×", "연결 종료") { stop("연결을 종료했습니다.") }
+        root.addView(disconnect, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.BOTTOM or Gravity.END).apply {
+            setMargins(0,0,dp(8),dp(8))
+        })
+        statsToggle = overlayButton("≡", "성능 통계 표시 또는 숨기기") {
+            statsExpanded = !statsExpanded
+            stats.visibility = if (statsExpanded || !hasVideo) View.VISIBLE else View.GONE
+        }
+        root.addView(statsToggle, FrameLayout.LayoutParams(dp(36), dp(36), Gravity.BOTTOM or Gravity.END).apply {
+            setMargins(0,0,dp(54),dp(10))
+        })
         ip = EditText(this).apply { hint = "PC IPv4 주소"; setSingleLine(); setText(prefs.getString("pc_ip", "127.0.0.1")); setTextColor(Color.WHITE) }
         code = EditText(this).apply { hint = "PC 연결 코드 6자리"; inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD; setSingleLine(); setTextColor(Color.WHITE) }
         status = TextView(this).apply { setTextColor(Color.LTGRAY) }
@@ -75,20 +101,56 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             addView(status)
         }
         root.addView(panel, FrameLayout.LayoutParams(min(resources.displayMetrics.widthPixels, dp(540)), -2, Gravity.CENTER))
+        root.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (right-left != oldRight-oldLeft || bottom-top != oldBottom-oldTop) fitVideo()
+        }
         setContentView(root)
+        setSystemBars(true)
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         root.requestFocus()
     }
     override fun surfaceCreated(holder: SurfaceHolder) { surfaceReady = true }
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
     override fun surfaceDestroyed(holder: SurfaceHolder) { surfaceReady = false; stop("화면 연결이 종료되었습니다.") }
+    @Suppress("DEPRECATION")
+    private fun setSystemBars(streaming: Boolean) {
+        window.statusBarColor = Color.BLACK
+        window.navigationBarColor = Color.BLACK
+        if (Build.VERSION.SDK_INT >= 28) window.navigationBarDividerColor = Color.BLACK
+        if (Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.insetsController?.let { controller ->
+                controller.setSystemBarsAppearance(0, WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS)
+                controller.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                if (streaming) controller.hide(WindowInsets.Type.systemBars()) else controller.show(WindowInsets.Type.systemBars())
+            }
+        } else {
+            window.decorView.systemUiVisibility = if (streaming)
+                View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                else 0
+        }
+    }
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && ::root.isInitialized) setSystemBars(true)
+    }
     private fun hideKeyboard() {
+        ip.clearFocus(); code.clearFocus(); root.requestFocus()
         (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(root.windowToken, 0)
         if (Build.VERSION.SDK_INT >= 30) window.insetsController?.hide(WindowInsets.Type.ime())
-        ip.clearFocus(); code.clearFocus(); root.requestFocus()
+    }
+    private fun fitVideo() {
+        if (videoWidth <= 0 || videoHeight <= 0 || root.width <= 0 || root.height <= 0) return
+        val scale = min(root.width.toFloat() / videoWidth, root.height.toFloat() / videoHeight)
+        val w = (videoWidth * scale).toInt().coerceAtLeast(1)
+        val h = (videoHeight * scale).toInt().coerceAtLeast(1)
+        val params = surfaceView.layoutParams
+        if (params.width != w || params.height != h)
+            surfaceView.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.CENTER)
     }
     private fun connect() {
-        if (!surfaceReady || active != null) return
+        if (active != null) return
+        if (!surfaceReady || !surfaceView.holder.surface.isValid) { status.text = "화면 준비 중입니다. 잠시 후 다시 연결하세요."; return }
         val address = ip.text.toString().trim(); val token = code.text.toString().trim()
         if (address.split('.').let { it.size != 4 || it.any { x -> x.toIntOrNull()?.let { n -> n !in 0..255 } ?: true } } || !Regex("[0-9]{6}").matches(token)) { status.text = "IPv4 주소와 6자리 코드를 입력하세요."; return }
         val lowLatency = lowLatencyOutput.isChecked
@@ -96,15 +158,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val session = Session(); active = session
         hideKeyboard()
         videoCover.visibility = View.VISIBLE
+        statsExpanded = false; hasVideo = false
         panel.visibility = View.GONE; stats.visibility = View.VISIBLE; stats.text = "연결 중…"; disconnect.visibility = View.VISIBLE
-        @Suppress("DEPRECATION")
-        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        statsToggle.visibility = View.VISIBLE
+        setSystemBars(true)
         thread(name = "DisplaySC-decoder") { stream(session, address, token, lowLatency) }
     }
     private fun stop(message: String) {
         val session = active
-        session?.close()
         if (session == null) return
+        if (!session.stopped) session.stopReason = message
+        session.close()
         videoCover.visibility = View.VISIBLE
         stats.text = message
         // Wait for worker finalization before allowing another decoder on the same Surface.
@@ -113,11 +177,22 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun restore(message: String) {
         videoCover.visibility = View.VISIBLE
         hideKeyboard()
+        hasVideo = false; statsExpanded = false
         panel.visibility = View.VISIBLE; status.text = message; stats.visibility = View.GONE; disconnect.visibility = View.GONE
-        window.decorView.systemUiVisibility = 0
+        statsToggle.visibility = View.GONE
+        setSystemBars(true)
+        videoWidth = 0; videoHeight = 0
+        surfaceView.layoutParams = FrameLayout.LayoutParams(-1, -1, Gravity.CENTER)
         window.attributes = window.attributes.apply { preferredDisplayModeId = 0 }
         if (Build.VERSION.SDK_INT >= 30 && surfaceView.holder.surface.isValid)
             try { surfaceView.holder.surface.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) } catch (_: Exception) {}
+    }
+    private fun firstVideoShown() {
+        videoCover.visibility = View.GONE
+        if (!hasVideo) {
+            hasVideo = true
+            stats.visibility = if (statsExpanded) View.VISIBLE else View.GONE
+        }
     }
     @Suppress("DEPRECATION")
     private fun setMode(width: Int, height: Int, fps: Int) {
@@ -126,14 +201,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val best = d.supportedModes.filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }.minByOrNull { abs(it.refreshRate - fps) }
         if (best != null) window.attributes = window.attributes.apply { preferredDisplayModeId = best.modeId }
         if (Build.VERSION.SDK_INT >= 30) try { surfaceView.holder.surface.setFrameRate(fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) } catch (_: Exception) {}
-        root.post {
-            val scale = min(root.width.toFloat() / width, root.height.toFloat() / height)
-            if (scale > 0) surfaceView.layoutParams = FrameLayout.LayoutParams((width * scale).toInt(), (height * scale).toInt(), Gravity.CENTER)
-        }
+        videoWidth = width; videoHeight = height
+        fitVideo()
     }
     private fun stream(s: Session, address: String, token: String, lowLatency: Boolean) {
         var codec: MediaCodec? = null
         var failure = "연결이 종료되었습니다."
+        var stage = "PC 접속"
         var reader: Thread? = null
         var renderThread: HandlerThread? = null
         val queue = ArrayBlockingQueue<Packet>(4)
@@ -142,6 +216,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         try {
             s.socket.tcpNoDelay = true
             s.socket.connect(InetSocketAddress(address, 47800), 5000)
+            stage = "인증 및 가상 모니터 준비"
+            runOnUiThread { if (active === s && !s.stopped) stats.text = "PC 접속 완료 · 가상 모니터 준비 중…" }
             s.socket.soTimeout = 45000 // allow Windows to activate and configure virtual monitor
             s.socket.getOutputStream().write(token.toByteArray(Charsets.US_ASCII))
             val input = DataInputStream(s.socket.getInputStream())
@@ -152,6 +228,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             val width = h.int; val height = h.int; val fps = h.int; val bitrate = h.int
             require(width in 2..3840 && height in 2..2160 && width % 2 == 0 && height % 2 == 0 && fps in 1..144 && bitrate in 1_000_000..200_000_000)
             s.socket.soTimeout = 0
+            stage = "첫 영상 수신"
             runOnUiThread { if (active === s && !s.stopped) setMode(width, height, fps) }
             reader = thread(name = "DisplaySC-network") {
                 try {
@@ -189,6 +266,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             val csd = parameterSets(first.data)
             csd[7]?.let { format.setByteBuffer("csd-0", ByteBuffer.wrap(it)) }
             csd[8]?.let { format.setByteBuffer("csd-1", ByteBuffer.wrap(it)) }
+            stage = "영상 디코더 초기화"
             val decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             codec = decoder
             // Only decoded outputs are eligible for replacement; compressed H.264 is never discarded.
@@ -205,7 +283,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             decoder.setOnFrameRenderedListener({ _, pts, nanoTime ->
                 surfaceFrames.incrementAndGet()
                 if (firstRender.compareAndSet(false, true)) runOnUiThread {
-                    if (active === s && !s.stopped) videoCover.visibility = View.GONE
+                    if (active === s && !s.stopped) firstVideoShown()
                 }
                 val arrival = waitingForSurface.remove(pts)
                 if (arrival != null && nanoTime >= arrival) {
@@ -213,6 +291,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 }
             }, Handler(callbackThread.looper))
             decoder.start()
+            stage = "영상 재생"
             val decoderName = decoder.name
             val info = MediaCodec.BufferInfo()
             var pending: Packet? = first
@@ -231,7 +310,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 // Some codecs batch or omit frame callbacks. Uncover after a successful first submission
                 // with a short grace period if no callback has arrived; never uncover an ended session.
                 if (presented == 1L) root.postDelayed({
-                    if (active === s && !s.stopped) videoCover.visibility = View.GONE
+                    if (active === s && !s.stopped) firstVideoShown()
                 }, 250)
             }
             fun drain() {
@@ -304,7 +383,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 }
             }
             failure = readerError.get() ?: failure
-        } catch (e: Exception) { failure = readerError.get() ?: ("연결 종료: " + e.message) }
+        } catch (e: Exception) {
+            failure = s.stopReason ?: readerError.get() ?: when {
+                stage == "PC 접속" && (e is ConnectException || e is SocketTimeoutException) ->
+                    if (address == "127.0.0.1") "USB 접속 실패: PC에서 USB 모드로 서버를 시작하고 ADB reverse 상태를 확인하세요."
+                    else "Wi-Fi 접속 실패: PC의 서버 대기 상태, 주소, 같은 LAN/방화벽을 확인하세요."
+                stage == "인증 및 가상 모니터 준비" && e is EOFException ->
+                    "서버가 연결을 닫았습니다. PC의 연결 코드와 실행 로그를 확인하세요."
+                else -> "${stage} 실패: ${e.message ?: e.javaClass.simpleName}"
+            }
+        }
         finally {
             s.close()
             reader?.interrupt()
@@ -313,7 +401,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             try { codec?.release() } catch (_: Exception) {}
             renderThread?.quitSafely()
             try { renderThread?.join(500) } catch (_: Exception) {}
-            runOnUiThread { if (active === s) { active = null; if (!isDestroyed) restore(failure) } }
+            runOnUiThread { if (active === s) { active = null; if (!isDestroyed) restore(s.stopReason ?: failure) } }
         }
     }
     // Extract Annex-B SPS/PPS including their start codes for MediaCodec.

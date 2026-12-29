@@ -56,7 +56,7 @@ public partial class MainWindow : Window
             if (source == null || !ReferenceEquals(source, server)) return;
             if (s.Contains("세션 시작:") || s.Contains("저지연 파이프라인:")) SetStatus("화면 준비", "#F7D58B");
             else if (s.Contains("다음 연결 대기 중")) { SetStatus("연결 대기", "#F7D58B"); ClearMetrics(); }
-            else if (s.Contains("치명적 오류")) LogExpander.IsExpanded = true;
+            else if (s.Contains("치명적 오류") || s.Contains("세션 종료(오류)") || s.Contains("연결 코드 불일치")) LogExpander.IsExpanded = true;
             if (s.Contains("[실측"))
             {
                 var match = Performance.Match(s);
@@ -93,9 +93,11 @@ public partial class MainWindow : Window
             DisplayBox.ItemsSource = list;
             DisplayBox.SelectedItem = list.FirstOrDefault(t => t.Source == previous) ?? list.FirstOrDefault();
             DisplayStatus.Text = Automatic ? "연결 대기 중에는 가상 화면이 없어도 정상입니다." : list.Length == 0 ? "독립 가상 화면 없음. 서명된 VDD 설치 후 Windows에서 '디스플레이 확장'을 설정하세요." : "복제 및 물리 모니터는 자동으로 제외됩니다.";
+            var previousIp = IpBox.SelectedItem as string;
             IpBox.ItemsSource = NetworkInterface.GetAllNetworkInterfaces().Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
                 .SelectMany(n => n.GetIPProperties().UnicastAddresses).Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork).Select(a => a.Address.ToString()).Distinct().ToArray();
-            IpBox.SelectedIndex = 0;
+            if (previousIp != null && IpBox.Items.Contains(previousIp)) IpBox.SelectedItem = previousIp;
+            else IpBox.SelectedIndex = 0;
         }
         catch (Exception ex) { Log(ex.Message); }
     }
@@ -166,12 +168,17 @@ public partial class MainWindow : Window
             string bind = Usb ? "127.0.0.1" : IpBox.SelectedItem as string ?? throw new InvalidOperationException("PC IP를 선택하세요.");
             var serverPath = Path.Combine(AppContext.BaseDirectory, "server", "TabletDisplay.Server.exe");
             if (!File.Exists(serverPath)) throw new FileNotFoundException("서버가 없습니다. build.ps1로 함께 빌드하세요.", serverPath);
+            Log($"연결 방식: {(Usb ? "USB (ADB reverse)" : "Wi-Fi / USB 테더링")}, 서버 주소: {bind}:47800");
             if (Usb)
             {
                 adb = new AdbService().Detect() ?? throw new InvalidOperationException("Android SDK platform-tools(adb)를 설치하세요.");
                 var mapped = await ProcessRunner.RunAsync(adb, new[] { "-d", "reverse", "--no-rebind", Port, Port });
                 if (!mapped.Success) throw new InvalidOperationException("USB 장치 하나를 연결하고 USB 디버깅을 승인하세요: " + mapped.Combined);
                 usbMapped = true;
+                var reverseList = await ProcessRunner.RunAsync(adb, new[] { "-d", "reverse", "--list" });
+                if (!reverseList.Success || !Regex.IsMatch(reverseList.Combined, @"(?:^|\s)tcp:47800\s+tcp:47800(?:\s|$)"))
+                    throw new InvalidOperationException("USB reverse 연결 확인 실패: " + reverseList.Combined);
+                Log("ADB reverse 확인: " + Port);
             }
             var token = RandomNumberGenerator.GetInt32(100000, 1000000).ToString();
             var psi = new ProcessStartInfo(serverPath) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true, StandardOutputEncoding = System.Text.Encoding.UTF8, StandardErrorEncoding = System.Text.Encoding.UTF8 };
@@ -179,6 +186,8 @@ public partial class MainWindow : Window
             if (automatic)
                 foreach (var arg in new[] { "--auto-display", "--width", current.Width.ToString(), "--height", current.Height.ToString() }) psi.ArgumentList.Add(arg);
             else { psi.ArgumentList.Add("--source"); psi.ArgumentList.Add(t!.Source); }
+            psi.ArgumentList.Add("--conversion");
+            psi.ArgumentList.Add((ConversionBox.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "auto");
             if (LowLatencyBox.IsChecked != true) psi.ArgumentList.Add("--serial");
             psi.Environment["DISPLAYSC_TOKEN"] = token;
             var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
@@ -191,7 +200,7 @@ public partial class MainWindow : Window
                         if (ReferenceEquals(server, process))
                         {
                             pairAddress = bind; pairToken = token;
-                            PairInfo.Text = $"PC 주소: {bind}   ·   코드: {token}";
+                            PairInfo.Text = $"{(Usb ? "USB" : "Wi-Fi")} · 주소: {bind}\n연결 코드: {token}";
                             CopyButton.IsEnabled = true;
                             SetStatus("연결 대기", "#F7D58B");
                         }

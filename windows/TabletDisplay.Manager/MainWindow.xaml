@@ -51,6 +51,13 @@
                         <Button x:Name="ApplyButton" Content="가상 화면에 적용" HorizontalAlignment="Left" Click="ApplyClick" Margin="0,8,0,0" Visibility="Collapsed"/>
                         <Expander Header="고급 설정" Foreground="{StaticResource Muted}" FontSize="12" Margin="0,11,0,0">
                             <StackPanel Margin="0,8,0,0">
+                                <TextBlock Text="색상 변환 방식" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox x:Name="ConversionBox" SelectedIndex="0" Margin="0,0,0,3">
+                                    <ComboBoxItem Content="자동 (GPU 우선 / CPU 폴백)" Tag="auto"/>
+                                    <ComboBoxItem Content="GPU (실험)" Tag="gpu"/>
+                                    <ComboBoxItem Content="CPU (기존 안정 모드)" Tag="cpu"/>
+                                </ComboBox>
+                                <TextBlock Text="GPU 모드는 NV12 변환만 GPU로 수행합니다." FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,0,0,8"/>
                                 <CheckBox x:Name="LowLatencyBox" IsChecked="True" Content="저지연 파이프라인 (실험)" Foreground="{StaticResource Ink}"/>
                                 <TextBlock Text="문제가 생기면 체크 해제 후 다시 연결하세요." Foreground="{StaticResource Muted}" TextWrapping="Wrap" FontSize="11" Margin="0,4,0,8"/>
                                 <WrapPanel><Button Content="새로고침" Click="RefreshClick" Margin="0,0,6,5"/><Button Content="Windows 화면 설정" Click="SettingsClick" Margin="0,0,6,5"/><Button Content="VDD 설치 안내" Click="DriverClick" Margin="0,0,0,5"/></WrapPanel>
