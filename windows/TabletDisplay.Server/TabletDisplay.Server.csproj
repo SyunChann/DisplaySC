@@ -13,4 +13,5 @@
     <PackageReference Include="Vortice.MediaFoundation" Version="3.9.0" />
   </ItemGroup>
   <ItemGroup><Compile Include="../Shared/DisplayTopology.cs" Link="DisplayTopology.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="../TabletDisplay.Manager/Services/DisplayModes.cs" Link="DisplayModes.cs" /></ItemGroup>
 </Project>

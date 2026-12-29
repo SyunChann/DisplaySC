@@ -117,7 +117,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         try {
             s.socket.tcpNoDelay = true
             s.socket.connect(InetSocketAddress(address, 47800), 5000)
-            s.socket.soTimeout = 8000
+            s.socket.soTimeout = 45000 // allow Windows to activate and configure virtual monitor
             s.socket.getOutputStream().write(token.toByteArray(Charsets.US_ASCII))
             val input = DataInputStream(s.socket.getInputStream())
             val header = ByteArray(24); input.readFully(header)

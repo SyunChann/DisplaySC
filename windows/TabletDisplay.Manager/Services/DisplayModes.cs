@@ -24,6 +24,60 @@ internal static class DisplayModes
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int ChangeDisplaySettingsEx(string name, ref DevMode mode, IntPtr hwnd, uint flags, IntPtr param);
     private static DevMode Empty() => new() { Size = (short)Marshal.SizeOf<DevMode>(), Device = "", Form = "" };
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct DisplayDevice
+    {
+        public int Size;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Name;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Description;
+        public uint Flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Id;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Key;
+    }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumDisplayDevices(string? device, uint index, ref DisplayDevice info, uint flags);
+    private static DisplayDevice EmptyDevice() => new() { Size = Marshal.SizeOf<DisplayDevice>(), Name = "", Description = "", Id = "", Key = "" };
+    internal static bool TryAttachMtt(string instanceId, Mode mode)
+    {
+        var candidates = new List<string>();
+        int right = 0;
+        for (uint i = 0; ; i++)
+        {
+            var adapter = EmptyDevice();
+            if (!EnumDisplayDevices(null, i, ref adapter, 0)) break;
+            if ((adapter.Flags & 1) != 0)
+            {
+                var current = Empty();
+                if (EnumDisplaySettings(adapter.Name, -1, ref current)) right = Math.Max(right, current.X + current.Width);
+                continue;
+            }
+            if ((adapter.Flags & 4) != 0) continue; // never touch primary
+            bool isMtt = string.Equals(adapter.Id, instanceId, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(adapter.Id, @"ROOT\MttVDD", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(adapter.Id, "MttVDD", StringComparison.OrdinalIgnoreCase);
+            if (!isMtt) continue;
+            var monitor = EmptyDevice();
+            if (EnumDisplayDevices(adapter.Name, 0, ref monitor, 0) &&
+                string.Equals(monitor.Description.Trim(), "VDD by MTT", StringComparison.OrdinalIgnoreCase))
+                candidates.Add(adapter.Name);
+        }
+        if (candidates.Count != 1 || right <= 0) return false;
+        string name = candidates[0];
+        if (!List(name).Contains(mode)) return false;
+        var d = Empty();
+        if (!EnumDisplaySettings(name, -2, ref d)) return false;
+        d.X = right; d.Y = 0; d.Width = mode.Width; d.Height = mode.Height; d.Frequency = mode.Hz;
+        d.Fields = 0x20 | 0x80000 | 0x100000 | 0x400000; // position and requested mode only
+        if (ChangeDisplaySettingsEx(name, ref d, IntPtr.Zero, 2, IntPtr.Zero) != 0) return false;
+        return ChangeDisplaySettingsEx(name, ref d, IntPtr.Zero, 1, IntPtr.Zero) == 0;
+    }
+    internal static bool IsPrimary(string name)
+    {
+        var d = Empty();
+        if (!EnumDisplaySettings(name, -1, ref d)) throw new InvalidOperationException("화면 위치 조회 실패");
+        return d.X == 0 && d.Y == 0;
+    }
     internal static Mode? Current(string name)
     {
         var d = Empty();

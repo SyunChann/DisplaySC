@@ -25,6 +25,7 @@ internal sealed class Options
     public int Width = 0;   // 0 = 캡처 해상도 그대로
     public int Height = 0;
     public bool ListOnly = false;
+    public bool AutoDisplay = false;
     public bool Serial = Environment.GetEnvironmentVariable("DISPLAYSC_SERIAL") == "1";
 
     public static Options Parse(string[] args)
@@ -44,9 +45,10 @@ internal sealed class Options
                 case "--width": o.Width = int.Parse(Next()); break;
                 case "--height": o.Height = int.Parse(Next()); break;
                 case "--list": o.ListOnly = true; break;
+                case "--auto-display": o.AutoDisplay = true; break;
                 case "--serial": o.Serial = true; break;
                 case "--help":
-                    Console.WriteLine("사용법: TabletDisplay.Server [--list] [--source GDI이름 | --display N] [--bind IPv4] [--fps 1..144] [--port 47800] [--bitrate Mbps] [--width W --height H] [--serial]");
+                    Console.WriteLine("사용법: TabletDisplay.Server [--list] [--source GDI이름 | --display N] [--bind IPv4] [--fps 1..144] [--port 47800] [--bitrate Mbps] [--width W --height H] [--serial] [--auto-display --width W --height H]");
                     Environment.Exit(0); break;
                 default: throw new ArgumentException($"알 수 없는 옵션: {args[i]} (--help 참고)");
             }
@@ -105,6 +107,20 @@ internal static partial class Program
         try { opt = Options.Parse(args); }
         catch (Exception ex) { ServerLog.Error($"옵션 오류: {ex.Message}"); PauseBeforeExit(); return 2; }
 
+        AutoVirtualDisplay? auto = null;
+        DisplayInfo? display = null;
+        int outW = 0, outH = 0;
+        if (opt.AutoDisplay && !opt.ListOnly)
+        {
+            if (opt.Width is < 800 or > 3840 || opt.Height is < 600 or > 2160 ||
+                opt.Width % 2 != 0 || opt.Height % 2 != 0 || opt.Fps < 30 ||
+                opt.DisplayName != null || opt.DisplayIndex >= 0)
+                throw new ArgumentException("자동 모드는 해상도/주사율만 지정하세요.");
+            auto = new AutoVirtualDisplay();
+            await auto.InitializeAsync();
+        }
+        else
+        {
         var displays = EnumerateDisplays();
         ServerLog.Info("== 디스플레이 목록 ==");
         foreach (var d in displays)
@@ -126,7 +142,7 @@ internal static partial class Program
             PauseBeforeExit();
             return 2;
         }
-        var display = displays[opt.DisplayIndex];
+        display = displays[opt.DisplayIndex];
         var target = topology.SingleOrDefault(t => t.Independent && t.Source.Equals(display.Name, StringComparison.OrdinalIgnoreCase));
         if (display.IsPrimary || target == null)
             throw new InvalidOperationException("독립적인 가상 확장 모니터가 아닙니다. Windows 디스플레이에서 확장 및 VDD를 확인하세요.");
@@ -134,11 +150,13 @@ internal static partial class Program
             throw new InvalidOperationException($"목표 FPS {opt.Fps}가 실제 가상 화면 주사율 {target.RefreshHz:F1}Hz보다 높습니다.");
         if ((opt.Width != 0 && opt.Width != display.Width) || (opt.Height != 0 && opt.Height != display.Height))
             throw new InvalidOperationException("전송 크기는 실제 확장 화면과 같아야 합니다. Windows 디스플레이 설정에서 해상도를 변경하세요.");
-        int outW = display.Width;
-        int outH = display.Height;
+        outW = display.Width;
+        outH = display.Height;
         if (outW < 2 || outH < 2 || outW > 3840 || outH > 2160 || outW % 2 != 0 || outH % 2 != 0)
             throw new InvalidOperationException("지원되는 짝수 해상도(최대 3840×2160)를 선택하세요.");
         ServerLog.Info($"선택된 디스플레이: {display.Describe()} -> 전송 {outW}x{outH} @{opt.Fps}fps(목표), 비트레이트 {opt.BitrateMbps}Mbps");
+
+        }
 
         if (!IPAddress.TryParse(opt.Bind, out var bind) || bind.AddressFamily != AddressFamily.InterNetwork || bind.Equals(IPAddress.Any))
             throw new ArgumentException("--bind에는 실제 IPv4 주소 또는 127.0.0.1을 입력하세요.");
@@ -147,6 +165,12 @@ internal static partial class Program
         ServerLog.Info($"TCP {bind}:{opt.Port} 대기 중. 태블릿 앱에서 이 PC의 IP를 입력하세요. (종료: Ctrl+C)");
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+        if (Console.IsInputRedirected)
+            _ = Task.Run(() =>
+            {
+                try { Console.ReadLine(); cts.Cancel(); }
+                catch (ObjectDisposedException) { }
+            });
 
         while (!cts.IsCancellationRequested)
         {
@@ -159,6 +183,8 @@ internal static partial class Program
                 await Task.Delay(500, cts.Token).ContinueWith(_ => { });
                 continue;
             }
+            bool activated = false;
+            List<DisplayInfo>? sessionDisplays = null;
             try
             {
                 client.NoDelay = true;
@@ -175,6 +201,18 @@ internal static partial class Program
                         continue;
                     }
                 }
+                if (auto != null)
+                {
+                    activated = true; // cleanup even if enable or mode change fails
+                    var target = await auto.EnableAsync(opt.Width, opt.Height, opt.Fps, cts.Token);
+                    sessionDisplays = EnumerateDisplays();
+                    display = sessionDisplays.SingleOrDefault(d => !d.IsPrimary && d.Name.Equals(target.Source, StringComparison.OrdinalIgnoreCase))
+                        ?? throw new InvalidOperationException("자동 생성된 DXGI 화면을 찾을 수 없습니다.");
+                    outW = display.Width; outH = display.Height;
+                    if (outW != opt.Width || outH != opt.Height || target.RefreshHz + 0.5 < opt.Fps)
+                        throw new InvalidOperationException("자동 화면 해상도 또는 주사율이 요청과 다릅니다.");
+                }
+                if (display == null) throw new InvalidOperationException("대상 화면이 없습니다.");
                 // Re-check topology on every connection. Never silently stream a different desktop.
                 if (!DisplayTopology.GetActive().Any(t => t.Independent && t.Source.Equals(display.Name, StringComparison.OrdinalIgnoreCase)))
                     throw new InvalidOperationException("가상 화면 연결이 변경되었습니다. 서버를 다시 시작하세요.");
@@ -188,7 +226,25 @@ internal static partial class Program
                 // 세션 오류로 프로세스를 죽이지 않는다. 전체 스택을 로그에 남기고 다음 연결을 기다린다.
                 ServerLog.Exception("세션 종료(오류)", ex);
             }
-            finally { client.Dispose(); }
+            finally
+            {
+                client.Dispose();
+                if (sessionDisplays != null)
+                {
+                    foreach (var d in sessionDisplays) d.Output.Dispose();
+                    foreach (var adapter in sessionDisplays.Select(d => d.Adapter).Distinct()) adapter.Dispose();
+                    display = null;
+                }
+                if (activated && auto != null)
+                {
+                    try { await auto.DisableAsync(cleanup: true); }
+                    catch (Exception ex)
+                    {
+                        ServerLog.Exception("가상 모니터 정리 실패. 장치 관리자에서 MTT VDD 상태 확인", ex);
+                        cts.Cancel();
+                    }
+                }
+            }
             if (!cts.IsCancellationRequested) ServerLog.Info("다음 연결 대기 중...");
         }
         listener.Stop();
