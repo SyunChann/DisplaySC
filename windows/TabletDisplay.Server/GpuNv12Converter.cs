@@ -77,7 +77,7 @@ internal sealed unsafe class GpuNv12Converter : IDisposable
                 throw new NotSupportedException("GPU 커서 형식 미지원");
             if (!ReferenceEquals(shape, _lastShape))
             {
-                var mappedCursor = _context.Map(_cursor!, 0, MapMode.WriteDiscard, MapFlags.None);
+                var mappedCursor = _context.Map(_cursor!, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
                 try
                 {
                     for (int y = 0; y < rows; y++)
@@ -99,7 +99,7 @@ internal sealed unsafe class GpuNv12Converter : IDisposable
                 _lastShape = shape;
             }
         }
-        var mapped = _context.Map(_constants!, 0, MapMode.WriteDiscard, MapFlags.None);
+        var mapped = _context.Map(_constants!, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
         try
         {
             int* p = (int*)mapped.DataPointer;
@@ -126,7 +126,7 @@ internal sealed unsafe class GpuNv12Converter : IDisposable
         }
         var read = Stopwatch.StartNew();
         _context.CopyResource(_readback!, _output!);
-        var result = _context.Map(_readback!, 0, MapMode.Read, MapFlags.None);
+        var result = _context.Map(_readback!, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
         try { new ReadOnlySpan<byte>((void*)result.DataPointer, _size).CopyTo(destination); }
         finally { _context.Unmap(_readback!, 0); }
         LastReadbackMs = read.Elapsed.TotalMilliseconds;
@@ -143,7 +143,7 @@ internal sealed unsafe class GpuNv12Converter : IDisposable
     internal static void SelfTest()
     {
         D3D11.D3D11CreateDevice(null, DriverType.Warp, DeviceCreationFlags.BgraSupport,
-            new[] { FeatureLevel.Level_11_0 }, out var device, out var context).CheckError();
+            new[] { FeatureLevel.Level_11_0 }, out ID3D11Device device, out ID3D11DeviceContext context).CheckError();
         using (device)
         using (context)
         using (var source = device.CreateTexture2D(new Texture2DDescription
@@ -156,7 +156,7 @@ internal sealed unsafe class GpuNv12Converter : IDisposable
         {
             var bgra = new byte[8 * 4 * 4];
             new Random(231).NextBytes(bgra);
-            var m = context.Map(source, 0, MapMode.WriteDiscard, MapFlags.None);
+            var m = context.Map(source, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
             try {
                 for (int y = 0; y < 4; y++)
                     bgra.AsSpan(y * 32, 32).CopyTo(new Span<byte>((byte*)m.DataPointer + y * (int)m.RowPitch, 32));
