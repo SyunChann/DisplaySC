@@ -1,33 +1,117 @@
-<Window x:Class="TabletDisplay.Manager.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
- Title="DisplaySC" Width="700" Height="725" MinWidth="560" MinHeight="540" Background="#F1F5F9" Foreground="#17283D">
- <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="24">
-  <TextBlock Text="DisplaySC" FontSize="30" FontWeight="SemiBold"/>
-  <TextBlock Text="태블릿 전용 확장 모니터" Foreground="#52647B" Margin="0,0,0,20"/>
-  <Border Background="White" CornerRadius="12" Padding="16" Margin="0,0,0,12"><StackPanel>
-   <TextBlock Text="가상 모니터" FontWeight="SemiBold" FontSize="17"/>
-   <CheckBox x:Name="AutoDisplayBox" IsChecked="True" Margin="0,8,0,4" Content="태블릿 연결 시 자동 생성 / 종료 시 자동 제거 (MTT VDD)" Checked="AutoModeChanged" Unchecked="AutoModeChanged"/>
-   <TextBlock x:Name="AutoHint" Text="서명된 MTT VDD를 1회 설치하고 관리자 권한으로 실행하세요. 대기 중에는 MTT 장치가 비활성화됩니다." TextWrapping="Wrap" Foreground="#52647B"/>
-   <ComboBox x:Name="DisplayBox" Margin="0,8,0,4" SelectionChanged="DisplayChanged"/>
-   <TextBlock x:Name="DisplayStatus" TextWrapping="Wrap" Foreground="#52647B"/>
-   <WrapPanel Margin="0,8,0,0"><Button Content="새로고침" Click="RefreshClick"/><Button Content="Windows 화면 설정" Click="SettingsClick"/><Button Content="VDD 설치 안내" Click="DriverClick"/></WrapPanel>
-   <TextBlock Text="실제 해상도 / 주사율" Margin="0,8,0,2"/>
-   <ComboBox x:Name="ModeBox" Margin="0,0,0,4"/>
-   <ComboBox x:Name="AutoModeBox" Margin="0,0,0,4"/>
-   <Button x:Name="ApplyButton" Content="가상 화면에 적용" HorizontalAlignment="Left" Click="ApplyClick"/>
-   <TextBlock Text="비트레이트 (Mbps)" Margin="0,8,0,2"/>
-   <ComboBox x:Name="BitrateBox" SelectedIndex="2"><ComboBoxItem Content="15"/><ComboBoxItem Content="25"/><ComboBoxItem Content="40"/><ComboBoxItem Content="60"/><ComboBoxItem Content="80"/></ComboBox>
-   <CheckBox x:Name="LowLatencyBox" IsChecked="True" Margin="0,10,0,0" Content="저지연 파이프라인 (실험)"/>
-   <TextBlock Text="문제가 생기면 체크 해제 후 다시 연결하세요." Foreground="#52647B" TextWrapping="Wrap"/>
-  </StackPanel></Border>
-  <Border Background="White" CornerRadius="12" Padding="16" Margin="0,0,0,12"><StackPanel>
-   <TextBlock Text="연결" FontSize="17" FontWeight="SemiBold"/>
-   <ComboBox x:Name="TransportBox" SelectedIndex="0" SelectionChanged="TransportChanged" Margin="0,8,0,4"><ComboBoxItem Content="USB (ADB reverse)"/><ComboBoxItem Content="Wi-Fi / USB 테더링"/></ComboBox>
-   <ComboBox x:Name="IpBox"/>
-   <TextBlock x:Name="ConnectInfo" TextWrapping="Wrap" Margin="0,4,0,10"/>
-   <WrapPanel><Button x:Name="StartButton" Content="연결 시작" Click="StartClick" Background="#2056A5" Foreground="White"/><Button x:Name="StopButton" Content="서버 종료" Click="StopClick" IsEnabled="False"/></WrapPanel>
-   <TextBlock x:Name="PairInfo" TextWrapping="Wrap" FontWeight="SemiBold" FontSize="16"/>
-  </StackPanel></Border>
-  <TextBlock Text="실행 로그 / 성능" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,6"/>
-  <TextBox x:Name="LogBox" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Height="180" FontFamily="Consolas" FontSize="12"/>
- </StackPanel></ScrollViewer>
+<Window x:Class="TabletDisplay.Manager.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="DisplaySC" Icon="Assets/DisplaySC.ico" Width="500" Height="660" MinWidth="450" MinHeight="450"
+        WindowStartupLocation="CenterScreen" Background="#EDF3F6" Foreground="{StaticResource Ink}"
+        FontFamily="Segoe UI, Malgun Gothic" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
+    <DockPanel>
+        <Border DockPanel.Dock="Top" Background="#102638" Padding="18,14">
+            <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <StackPanel Orientation="Horizontal">
+                    <Image Source="Assets/DisplaySC.png" Width="43" Height="43" Margin="0,0,10,0"/>
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="DisplaySC" FontSize="23" FontWeight="Bold" Foreground="#F4F8FC"/>
+                        <TextBlock Text="태블릿을 나만의 확장 모니터로" FontSize="11" Foreground="#A5BCCB"/>
+                    </StackPanel>
+                </StackPanel>
+                <Border Grid.Column="1" Background="#213E50" CornerRadius="12" Padding="10,6" VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal">
+                        <Ellipse x:Name="StatusDot" Fill="#A5BCCB" Width="7" Height="7" Margin="0,0,6,0"/>
+                        <TextBlock x:Name="StatusText" Text="대기 중" Foreground="#F4F8FC" FontSize="11"/>
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </Border>
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Margin="14,12,14,6">
+                <Border Style="{StaticResource Card}">
+                    <StackPanel x:Name="SettingsPanel">
+                        <TextBlock Text="디스플레이 설정" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,9"/>
+                        <CheckBox x:Name="AutoDisplayBox" IsChecked="True" Content="가상 모니터 자동 생성 및 제거" FontWeight="SemiBold"
+                                  Checked="AutoModeChanged" Unchecked="AutoModeChanged"/>
+                        <TextBlock x:Name="AutoHint" Foreground="{StaticResource Muted}" FontSize="11"
+                                   Text="MTT VDD 설치 및 관리자 권한 필요" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                        <StackPanel x:Name="ManualPanel" Margin="0,8,0,0" Visibility="Collapsed">
+                            <ComboBox x:Name="DisplayBox" SelectionChanged="DisplayChanged"/>
+                            <TextBlock x:Name="DisplayStatus" TextWrapping="Wrap" Foreground="{StaticResource Muted}" FontSize="11" Margin="0,3,0,0"/>
+                        </StackPanel>
+                        <Grid Margin="0,12,0,0">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="112"/></Grid.ColumnDefinitions>
+                            <StackPanel>
+                                <TextBlock Text="해상도 / 주사율" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox x:Name="ModeBox" Visibility="Collapsed"/>
+                                <ComboBox x:Name="AutoModeBox"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="비트레이트 (Mbps)" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox x:Name="BitrateBox" SelectedIndex="2"><ComboBoxItem Content="15"/><ComboBoxItem Content="25"/><ComboBoxItem Content="40"/><ComboBoxItem Content="60"/><ComboBoxItem Content="80"/></ComboBox>
+                            </StackPanel>
+                        </Grid>
+                        <Button x:Name="ApplyButton" Content="가상 화면에 적용" HorizontalAlignment="Left" Click="ApplyClick" Margin="0,8,0,0" Visibility="Collapsed"/>
+                        <Expander Header="고급 설정" Foreground="{StaticResource Muted}" FontSize="12" Margin="0,11,0,0">
+                            <StackPanel Margin="0,8,0,0">
+                                <CheckBox x:Name="LowLatencyBox" IsChecked="True" Content="저지연 파이프라인 (실험)" Foreground="{StaticResource Ink}"/>
+                                <TextBlock Text="문제가 생기면 체크 해제 후 다시 연결하세요." Foreground="{StaticResource Muted}" TextWrapping="Wrap" FontSize="11" Margin="0,4,0,8"/>
+                                <WrapPanel><Button Content="새로고침" Click="RefreshClick" Margin="0,0,6,5"/><Button Content="Windows 화면 설정" Click="SettingsClick" Margin="0,0,6,5"/><Button Content="VDD 설치 안내" Click="DriverClick" Margin="0,0,0,5"/></WrapPanel>
+                            </StackPanel>
+                        </Expander>
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="연결" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,9"/>
+                        <Grid x:Name="ConnectionPanel">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <StackPanel>
+                                <TextBlock Text="연결 방식" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox x:Name="TransportBox" SelectedIndex="0" SelectionChanged="TransportChanged"><ComboBoxItem Content="USB (ADB)"/><ComboBoxItem Content="Wi-Fi / USB 테더링"/></ComboBox>
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="LAN 주소" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox x:Name="IpBox"/>
+                            </StackPanel>
+                        </Grid>
+                        <TextBlock x:Name="ConnectInfo" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,6,0,10"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <Button x:Name="StartButton" Content="연결 시작" Click="StartClick" Style="{StaticResource PrimaryButton}" MinHeight="38"/>
+                            <Button x:Name="StopButton" Grid.Column="2" Content="서버 종료" Click="StopClick" IsEnabled="False" MinHeight="38"/>
+                        </Grid>
+                        <Border Background="#EAF7F3" CornerRadius="8" Padding="10,8" Margin="0,10,0,0">
+                            <Grid>
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <TextBlock x:Name="PairInfo" Text="연결 시작 후 태블릿에 주소와 코드 입력" FontWeight="SemiBold" Foreground="#17685E" TextWrapping="Wrap" VerticalAlignment="Center" FontSize="12"/>
+                                <Button x:Name="CopyButton" Content="복사" Grid.Column="1" Click="CopyClick" IsEnabled="False" Margin="8,0,0,0" MinHeight="26" Padding="8,3" FontSize="11"/>
+                            </Grid>
+                        </Border>
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="실시간 전송" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <StackPanel>
+                                <TextBlock Text="전송 FPS" Style="{StaticResource FieldLabel}"/>
+                                <TextBlock x:Name="FpsText" Text="—" Foreground="{StaticResource Accent}" FontSize="22" FontWeight="SemiBold"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="1">
+                                <TextBlock Text="Mbps" Style="{StaticResource FieldLabel}"/>
+                                <TextBlock x:Name="MbpsText" Text="—" FontSize="22" FontWeight="SemiBold"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="PC 처리 ms" Style="{StaticResource FieldLabel}" ToolTip="캡처~전송 호출 완료 시간. 태블릿 표시까지의 총 지연이 아닙니다."/>
+                                <TextBlock x:Name="LatencyText" Text="—" FontSize="22" FontWeight="SemiBold" ToolTip="저지연 모드에서만 측정"/>
+                            </StackPanel>
+                        </Grid>
+                        <Expander x:Name="LogExpander" Header="실행 로그" FontSize="12" Foreground="{StaticResource Muted}" Margin="0,9,0,0">
+                            <TextBox x:Name="LogBox" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Height="180" FontFamily="Consolas" FontSize="11"
+                                     BorderThickness="0" Padding="8" Background="#102638" Foreground="#DDEBF3" Margin="0,8,0,0"/>
+                        </Expander>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+    </DockPanel>
 </Window>

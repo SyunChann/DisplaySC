@@ -6,6 +6,8 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
+using System.Text.RegularExpressions;
 using TabletDisplay.Manager.Services;
 using TabletDisplay.Shared;
 
@@ -18,6 +20,9 @@ public partial class MainWindow : Window
     private bool usbMapped;
     private bool busy;
     private bool closing;
+    private string? pairAddress, pairToken;
+    private static readonly Regex Performance = new(@"전송 (?<fps>[0-9.,]+)fps, (?:인코딩 평균 [0-9.,]+ms, 전송 )?(?<mbps>[0-9.,]+)Mbps", RegexOptions.CultureInvariant);
+    private static readonly Regex Processing = new(@"캡처~전송 호출 완료 (?<ms>[0-9.,]+)ms", RegexOptions.CultureInvariant);
     private const string Port = "tcp:47800";
     public MainWindow()
     {
@@ -42,13 +47,41 @@ public partial class MainWindow : Window
     private DisplayTopology.Target? Selected => DisplayBox.SelectedItem as DisplayTopology.Target;
     private bool Automatic => AutoDisplayBox.IsChecked == true;
     private bool Usb => TransportBox.SelectedIndex == 0;
-    private void Log(string s)
+    private void Log(string s, Process? source = null)
     {
         if (Dispatcher.HasShutdownStarted) return;
         Dispatcher.BeginInvoke(new Action(() => {
             if (LogBox.Text.Length > 30000) LogBox.Text = LogBox.Text[^16000..];
             LogBox.AppendText(s + Environment.NewLine); LogBox.ScrollToEnd();
+            if (source == null || !ReferenceEquals(source, server)) return;
+            if (s.Contains("세션 시작:") || s.Contains("저지연 파이프라인:")) SetStatus("화면 준비", "#F7D58B");
+            else if (s.Contains("다음 연결 대기 중")) { SetStatus("연결 대기", "#F7D58B"); ClearMetrics(); }
+            else if (s.Contains("치명적 오류")) LogExpander.IsExpanded = true;
+            if (s.Contains("[실측"))
+            {
+                var match = Performance.Match(s);
+                if (match.Success) { SetStatus("연결됨", "#62E6D0"); FpsText.Text = match.Groups["fps"].Value; MbpsText.Text = match.Groups["mbps"].Value; }
+                var latency = Processing.Match(s);
+                LatencyText.Text = latency.Success ? latency.Groups["ms"].Value : "—";
+            }
         }));
+    }
+    private void SetStatus(string label, string color)
+    {
+        StatusText.Text = label;
+        StatusDot.Fill = new SolidColorBrush((Color)ColorConverter.ConvertFromString(color));
+    }
+    private void ClearMetrics() { FpsText.Text = MbpsText.Text = LatencyText.Text = "—"; }
+    private void LockSettings(bool locked)
+    {
+        SettingsPanel.IsEnabled = !locked;
+        ConnectionPanel.IsEnabled = !locked;
+    }
+    private void CopyClick(object sender, RoutedEventArgs e)
+    {
+        if (pairAddress == null || pairToken == null) return;
+        try { Clipboard.SetText($"PC 주소: {pairAddress}\n연결 코드: {pairToken}"); }
+        catch (Exception ex) { Log("복사 실패: " + ex.Message); LogExpander.IsExpanded = true; }
     }
     private void Refresh()
     {
@@ -68,11 +101,12 @@ public partial class MainWindow : Window
     }
     private void AutoModeChanged(object sender, RoutedEventArgs e)
     {
-        if (AutoModeBox == null || ModeBox == null || ApplyButton == null || DisplayBox == null) return;
+        if (AutoModeBox == null || ModeBox == null || ApplyButton == null || DisplayBox == null || ManualPanel == null) return;
+        ManualPanel.Visibility = Automatic ? Visibility.Collapsed : Visibility.Visible;
         DisplayBox.IsEnabled = !Automatic;
         AutoModeBox.Visibility = Automatic ? Visibility.Visible : Visibility.Collapsed;
         ModeBox.Visibility = Automatic ? Visibility.Collapsed : Visibility.Visible;
-        ApplyButton.IsEnabled = !Automatic;
+        ApplyButton.Visibility = Automatic ? Visibility.Collapsed : Visibility.Visible;
         AutoHint.Visibility = Automatic ? Visibility.Visible : Visibility.Collapsed;
         Refresh();
     }
@@ -86,7 +120,7 @@ public partial class MainWindow : Window
     {
         if (IpBox == null || ConnectInfo == null) return;
         IpBox.IsEnabled = !Usb;
-        ConnectInfo.Text = Usb ? "USB 디버깅 허용 후 케이블 연결. 태블릿 주소는 127.0.0.1입니다." : "PC IPv4를 선택하세요. 신뢰할 수 있는 LAN에서만 사용하세요(영상 암호화 없음).";
+        ConnectInfo.Text = Usb ? "USB 디버깅 승인 필요 · 태블릿 주소 127.0.0.1" : "신뢰할 수 있는 LAN에서만 사용 (영상 암호화 없음)";
     }
     private void RefreshClick(object sender, RoutedEventArgs e) => Refresh();
     private void SettingsClick(object sender, RoutedEventArgs e) => Open("ms-settings:display");
@@ -107,7 +141,8 @@ public partial class MainWindow : Window
     private async void StartClick(object sender, RoutedEventArgs e)
     {
         if (busy || server != null) return;
-        busy = true; StartButton.IsEnabled = false;
+        busy = true; StartButton.IsEnabled = false; LockSettings(true); ClearMetrics(); SetStatus("준비 중", "#F7D58B");
+        PairInfo.Text = "서버 준비 중…";
         try
         {
             bool automatic = Automatic;
@@ -150,14 +185,19 @@ public partial class MainWindow : Window
             server = process;
             process.OutputDataReceived += (_, a) => {
                 if (a.Data == null) return;
-                Log(a.Data);
+                Log(a.Data, process);
                 if (a.Data.Contains($"TCP {bind}:47800 대기 중"))
                     Dispatcher.BeginInvoke(new Action(() => {
                         if (ReferenceEquals(server, process))
-                            PairInfo.Text = $"태블릿 PC 주소: {bind}   연결 코드: {token}";
+                        {
+                            pairAddress = bind; pairToken = token;
+                            PairInfo.Text = $"PC 주소: {bind}   ·   코드: {token}";
+                            CopyButton.IsEnabled = true;
+                            SetStatus("연결 대기", "#F7D58B");
+                        }
                     }));
             };
-            process.ErrorDataReceived += (_, a) => { if (a.Data != null) Log(a.Data); };
+            process.ErrorDataReceived += (_, a) => { if (a.Data != null) Log(a.Data, process); };
             process.Exited += (_, _) => Dispatcher.BeginInvoke(new Action(async () => {
                 if (ReferenceEquals(server, process))
                 {
@@ -168,10 +208,10 @@ public partial class MainWindow : Window
             PairInfo.Text = "서버 준비 중…";
             process.BeginOutputReadLine(); process.BeginErrorReadLine();
             StopButton.IsEnabled = true;
-            AutoDisplayBox.IsEnabled = false;
+
             Log("서버 준비 완료 후 태블릿 앱에서 주소와 코드를 입력하세요.");
         }
-        catch (Exception ex) { Log(ex.Message); await StopServerAsync(); await RemoveUsb(); Reset(); }
+        catch (Exception ex) { Log(ex.Message); LogExpander.IsExpanded = true; await StopServerAsync(); await RemoveUsb(); busy = false; Reset(); }
         finally { busy = false; if (server == null) StartButton.IsEnabled = true; }
     }
     private async Task StopServerAsync()
@@ -200,9 +240,15 @@ public partial class MainWindow : Window
         usbMapped = false; var result = await ProcessRunner.RunAsync(adb, new[] { "-d", "reverse", "--remove", Port });
         if (!result.Success) Log("USB reverse 해제 확인: " + result.Combined);
     }
-    private void Reset() { PairInfo.Text = ""; StopButton.IsEnabled = false; StartButton.IsEnabled = !busy; AutoDisplayBox.IsEnabled = true; Refresh(); }
+    private void Reset()
+    {
+        pairAddress = pairToken = null; CopyButton.IsEnabled = false;
+        PairInfo.Text = "연결 시작 후 태블릿에 주소와 코드 입력";
+        StopButton.IsEnabled = false; StartButton.IsEnabled = !busy;
+        LockSettings(false); ClearMetrics(); SetStatus("대기 중", "#A5BCCB"); Refresh();
+    }
     private async void StopClick(object sender, RoutedEventArgs e)
     {
-        busy = true; StopButton.IsEnabled = false; await StopServerAsync(); await RemoveUsb(); busy = false; Reset();
+        busy = true; StopButton.IsEnabled = false; CopyButton.IsEnabled = false; SetStatus("종료 중", "#F7D58B"); await StopServerAsync(); await RemoveUsb(); busy = false; Reset();
     }
 }
