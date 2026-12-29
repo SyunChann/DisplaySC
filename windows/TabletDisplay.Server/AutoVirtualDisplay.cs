@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using TabletDisplay.Shared;
@@ -10,6 +11,7 @@ internal sealed class AutoVirtualDisplay
 {
     private const string DeviceScript = """
         $ErrorActionPreference = 'Stop'
+        $ProgressPreference = 'SilentlyContinue'
         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
         $matches = @(Get-PnpDevice -Class Display -PresentOnly | Where-Object {
             $ids = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction SilentlyContinue).Data
@@ -17,10 +19,44 @@ internal sealed class AutoVirtualDisplay
         })
         if ($matches.Count -ne 1) { throw "Expected exactly one installed MTT VDD device; found $($matches.Count)." }
         $dev = $matches[0]
-        $problem = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode').Data
-        if ($problem -ne 0 -and $problem -ne 22) { throw "MTT VDD device problem code: $problem" }
         """;
     private string? _deviceId;
+    private const uint DnHasProblem = 0x00000400;
+    private const uint CmProbDisabled = 22;
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint CM_Locate_DevNodeW(out uint device, string instanceId, uint flags);
+    [DllImport("cfgmgr32.dll", ExactSpelling = true)]
+    private static extern uint CM_Get_DevNode_Status(out uint status, out uint problem, uint device, uint flags);
+    [DllImport("cfgmgr32.dll", ExactSpelling = true)]
+    private static extern uint CM_Enable_DevNode(uint device, uint flags);
+    [DllImport("cfgmgr32.dll", ExactSpelling = true)]
+    private static extern uint CM_Disable_DevNode(uint device, uint flags);
+
+    private static void CheckConfigRet(uint cr, string name)
+    {
+        if (cr != 0) throw new InvalidOperationException($"MTT VDD {name} 실패: CONFIGRET=0x{cr:X8}");
+    }
+
+    private static uint GetProblem(uint device)
+    {
+        CheckConfigRet(CM_Get_DevNode_Status(out uint status, out uint problem, device, 0), "상태 조회");
+        // Healthy devices need not expose DEVPKEY_Device_ProblemCode at all.
+        return (status & DnHasProblem) != 0 ? problem : 0;
+    }
+
+    private static void SetDeviceState(string instanceId, string action)
+    {
+        CheckConfigRet(CM_Locate_DevNodeW(out uint device, instanceId, 0), "장치 조회");
+        uint problem = GetProblem(device);
+        ServerLog.Info($"MTT VDD 장치: {instanceId}, 문제 코드={problem}, 요청={action}");
+        if (problem != 0 && problem != CmProbDisabled)
+            throw new InvalidOperationException($"MTT VDD 장치 문제 코드: {problem}");
+        if (action == "enable" && problem == CmProbDisabled)
+            CheckConfigRet(CM_Enable_DevNode(device, 0), "활성화");
+        else if (action == "disable" && problem == 0)
+            // Non-persistent: normal reboot permits Windows to restore the device.
+            CheckConfigRet(CM_Disable_DevNode(device, 0), "비활성화");
+    }
 
     public static void RequireAdministrator()
     {
@@ -38,16 +74,11 @@ internal sealed class AutoVirtualDisplay
 
     private async Task<string> CommandAsync(string action)
     {
-        string operation = action switch
-        {
-            "probe" => "",
-            "enable" => "if ($problem -eq 22) { Enable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction Stop | Out-Null }",
-            "disable" => "if ($problem -eq 0) { Disable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction Stop | Out-Null }",
-            _ => throw new ArgumentException("Unknown device operation")
-        };
-        // Pin subsequent operations to the original device instance as well as hardware ID.
+        if (action is not ("probe" or "enable" or "disable"))
+            throw new ArgumentException("Unknown device operation");
+        // Check the exact hardware ID and also pin the same device instance each time.
         string guard = _deviceId == null ? "" : "if ($dev.InstanceId -ne '" + _deviceId.Replace("'", "''") + "') { throw 'MTT device instance changed' }";
-        string script = DeviceScript + "\n" + guard + "\n" + operation + "\n[Console]::WriteLine($dev.InstanceId)";
+        string script = DeviceScript + "\n" + guard + "\n[Console]::WriteLine($dev.InstanceId)";
         var psi = new ProcessStartInfo
         {
             FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe"),
@@ -69,6 +100,10 @@ internal sealed class AutoVirtualDisplay
         string result = (await stdout).Trim();
         if (p.ExitCode != 0 || string.IsNullOrWhiteSpace(result))
             throw new InvalidOperationException("MTT VDD 제어 실패: " + (await stderr).Trim());
+        if (_deviceId != null && !string.Equals(_deviceId, result, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("MTT VDD 장치 인스턴스가 변경되었습니다.");
+        // Device status and state transitions are handled through Configuration Manager.
+        SetDeviceState(result, action);
         return result;
     }
 
