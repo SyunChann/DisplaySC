@@ -190,6 +190,7 @@ internal static partial class Program
                 await Task.Delay(500, cts.Token).ContinueWith(_ => { });
                 continue;
             }
+            using var closeOnStop = cts.Token.Register(static state => ((TcpClient)state!).Dispose(), client);
             bool activated = false;
             List<DisplayInfo>? sessionDisplays = null;
             try
@@ -227,7 +228,7 @@ internal static partial class Program
                 else await StreamPipelinedAsync(client, display, outW, outH, opt, cts.Token);
                 ServerLog.Info("세션 정상 종료");
             }
-            catch (OperationCanceledException) when (cts.IsCancellationRequested) { client.Dispose(); break; }
+            catch (Exception) when (cts.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
                 // 세션 오류로 프로세스를 죽이지 않는다. 전체 스택을 로그에 남기고 다음 연결을 기다린다.

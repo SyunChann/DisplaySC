@@ -23,6 +23,7 @@ public partial class MainWindow : Window
     private bool usbMapped;
     private bool busy;
     private bool closing;
+    private bool exitRequested;
     private bool settingsReady;
     private ConnectionSettings previousSettings = new();
     private readonly DispatcherTimer saveTimer = new() { Interval = TimeSpan.FromMilliseconds(300) };
@@ -44,7 +45,7 @@ public partial class MainWindow : Window
         };
         AutoModeBox.SelectedIndex = 0;
         InitializeTray();
-        StateChanged += (_, _) => { if (WindowState == WindowState.Minimized && tray != null) { ShowInTaskbar = false; Hide(); } };
+        StateChanged += (_, _) => { if (WindowState == WindowState.Minimized) HideToTray(); };
         saveTimer.Tick += (_, _) => { saveTimer.Stop(); SaveSettings(); };
         Loaded += (_, _) => {
             if (settingsReady) return;
@@ -58,21 +59,39 @@ public partial class MainWindow : Window
                 box.Unchecked += (_, _) => QueueSettingsSave();
             }
         };
-        Closing += async (_, e) =>
+        Closing += (_, e) =>
         {
             if (closing) return;
             e.Cancel = true;
-            if (busy) { RestoreWindow(); Log("진행 중인 작업이 끝난 후 창을 닫으세요."); LogExpander.IsExpanded = true; return; }
-            busy = true;
-            saveTimer.Stop(); SaveSettings();
-            try { await StopServerAsync(); await RemoveUsb(); }
-            finally
-            {
-                if (tray != null) { tray.Visible = false; tray.Dispose(); tray = null; }
-                trayMenu?.Dispose(); trayIcon?.Dispose();
-                closing = true; Close();
-            }
+            if (tray != null) Dispatcher.BeginInvoke(new Action(HideToTray));
+            else Dispatcher.BeginInvoke(new Action(async () => await ExitProgramAsync())); // 트레이 생성 실패 시 종료할 방법은 유지
         };
+    }
+    private void HideToTray()
+    {
+        if (tray == null) return;
+        ShowInTaskbar = false;
+        Hide();
+    }
+
+    private async Task ExitProgramAsync()
+    {
+        if (exitRequested) return;
+        exitRequested = true;
+        HideToTray(); // 실제 정리는 백그라운드에서, 창은 즉시 숨김
+        SetStatus("종료 중", "#F7D58B");
+        saveTimer.Stop(); SaveSettings();
+        // 시작/종료 작업이 진행 중이면 동시에 장치를 변경하지 않는다.
+        while (busy) await Task.Delay(50);
+        busy = true;
+        SetStatus("종료 중", "#F7D58B");
+        try { await StopServerAsync(); await RemoveUsb(); }
+        finally
+        {
+            if (tray != null) { tray.Visible = false; tray.Dispose(); tray = null; }
+            trayMenu?.Dispose(); trayIcon?.Dispose();
+            closing = true; Close();
+        }
     }
     private void InitializeTray()
     {
@@ -84,7 +103,7 @@ public partial class MainWindow : Window
             trayMenu.Items.Add("DisplaySC 열기", null, (_, _) => Dispatcher.BeginInvoke(new Action(RestoreWindow)));
             trayMenu.Items.Add(trayStop);
             trayMenu.Items.Add(new Forms.ToolStripSeparator());
-            trayMenu.Items.Add("프로그램 종료", null, (_, _) => Dispatcher.BeginInvoke(new Action(Close)));
+            trayMenu.Items.Add("프로그램 종료", null, (_, _) => Dispatcher.BeginInvoke(new Action(async () => await ExitProgramAsync())));
             tray = new Forms.NotifyIcon { Icon = trayIcon, Text = "DisplaySC · 대기 중", ContextMenuStrip = trayMenu, Visible = true };
             tray.DoubleClick += (_, _) => Dispatcher.BeginInvoke(new Action(RestoreWindow));
         }
@@ -97,12 +116,13 @@ public partial class MainWindow : Window
     }
     private void RestoreWindow()
     {
+        if (exitRequested) return;
         ShowInTaskbar = true;
         Show(); WindowState = WindowState.Normal; Activate();
     }
     private void QueueSettingsSave()
     {
-        if (!settingsReady || closing) return;
+        if (!settingsReady || exitRequested || closing) return;
         saveTimer.Stop(); saveTimer.Start();
     }
     private void LoadSettings()
@@ -266,7 +286,7 @@ public partial class MainWindow : Window
     }
     private async void StartClick(object sender, RoutedEventArgs e)
     {
-        if (busy || server != null) return;
+        if (exitRequested || busy || server != null) return;
         saveTimer.Stop(); SaveSettings();
         busy = true; StartButton.IsEnabled = false; LockSettings(true); ClearMetrics(); SetStatus("준비 중", "#F7D58B");
         PairInfo.Text = "서버 준비 중…";
@@ -352,6 +372,7 @@ public partial class MainWindow : Window
     {
         var p = server; server = null;
         if (p == null) return;
+        var elapsed = Stopwatch.StartNew();
         try
         {
             if (!p.HasExited)
@@ -366,7 +387,7 @@ public partial class MainWindow : Window
             Log("서버 정상 종료 실패: " + ex.Message + ". MTT 가상 모니터가 남으면 재시작하거나 장치 관리자에서 비활성화하세요.");
             try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
         }
-        finally { p.Dispose(); }
+        finally { p.Dispose(); Log($"서버 종료 대기: {elapsed.Elapsed.TotalMilliseconds:F0}ms"); }
     }
     private async Task RemoveUsb()
     {
@@ -383,7 +404,7 @@ public partial class MainWindow : Window
     }
     private async void StopClick(object sender, RoutedEventArgs e)
     {
-        if (busy || server == null) return;
+        if (exitRequested || busy || server == null) return;
         busy = true; StopButton.IsEnabled = false; CopyButton.IsEnabled = false; SetStatus("종료 중", "#F7D58B"); await StopServerAsync(); await RemoveUsb(); busy = false; Reset();
     }
 }

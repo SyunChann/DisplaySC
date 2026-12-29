@@ -35,3 +35,40 @@ jobs:
           name: DisplaySC
           path: dist/
           if-no-files-found: error
+
+  release:
+    # Only intentional release commits on main may publish. Normal builds remain artifacts.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'Release v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: DisplaySC
+          path: release-dist
+      - name: Publish verified build artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(tr -d '\r\n' < installer/version.txt)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          [[ "$COMMIT_MESSAGE" == "Release $tag "* || "$COMMIT_MESSAGE" == "Release $tag" ]]
+          mkdir -p release-assets
+          cp release-dist/installer/DisplaySC-Setup-x64.exe release-assets/
+          cp release-dist/android/DisplaySC-debug.apk release-assets/DisplaySC-Android.apk
+          (cd release-assets && sha256sum DisplaySC-Setup-x64.exe DisplaySC-Android.apk > SHA256SUMS.txt)
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists; no assets will be overwritten."
+            exit 1
+          fi
+          gh release create "$tag" release-assets/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "DisplaySC $tag" --notes-file installer/release-notes.md --latest
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,tagName,assets

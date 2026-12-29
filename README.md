@@ -12,7 +12,7 @@
   [![Android](https://img.shields.io/badge/Android-Kotlin-3DDC84)](https://developer.android.com/)
   [![License](https://img.shields.io/badge/license-MIT-087D70)](LICENSE)
 
-  [시작하기](#시작하기) · [권장-설정](#권장-설정) · [성능](#실측-성능) · [빌드](#소스에서-빌드)
+  [다운로드 (Releases)](https://github.com/SyunChann/DisplaySC/releases/latest) · [시작하기](#시작하기) · [권장-설정](#권장-설정) · [성능](#실측-성능) · [빌드](#소스에서-빌드)
 
 </div>
 
@@ -33,7 +33,7 @@
 
 ## 설치 프로그램 (Windows 11 x64)
 
-[GitHub Actions](https://github.com/SyunChann/DisplaySC/actions/workflows/build.yml) 성공한 빌드의 `DisplaySC` artifact에서 `installer/DisplaySC-Setup-x64.exe`를 실행하세요. 관리자 권한 승인 후 일반적인 설치 창을 통해 설치됩니다.
+[GitHub Releases](https://github.com/SyunChann/DisplaySC/releases/latest)에서 `DisplaySC-Setup-x64.exe`를 다운로드하고 실행하세요. 관리자 권한 승인 후 일반적인 설치 창을 통해 설치됩니다.
 
 - Windows 시작 메뉴와 선택적인 바탕 화면 바로 가기를 생성합니다.
 - .NET 8 런타임이 포함되어 있어 SDK나 PowerShell 빌드가 필요 없습니다.
@@ -42,7 +42,7 @@
 - Wi-Fi 연결은 Windows 방화벽의 개인 네트워크 허용 여부를 확인합니다. 설치 프로그램은 방화벽 및 드라이버를 자동 변경하지 않습니다.
 - 설치 경로 기본값: `C:\Program Files\DisplaySC`. Windows 설정의 설치된 앱에서 제거할 수 있습니다.
 - 업데이트/제거 전 트레이의 **프로그램 종료**를 눌러 서버와 가상 화면을 정리합니다.
-- 창의 최소화 버튼은 시스템 트레이로 숨기며, 트레이 아이콘을 더블클릭하거나 메뉴로 복원합니다. 창 X 또는 트레이의 프로그램 종료는 정상 종료입니다.
+- 창의 X 및 최소화 버튼은 시스템 트레이로 숨기며 연결은 유지됩니다. 트레이 아이콘을 더블클릭하거나 메뉴로 복원하고, **프로그램 종료**를 선택해야 실제 종료합니다.
 - 마지막 연결 방식, LAN 주소, 해상도/Hz, 비트레이트, 자동 모니터 및 변환 모드를 `%LOCALAPPDATA%\DisplaySC\settings.json`에 저장합니다. 연결 코드는 매 서버 실행 시 새로 생성합니다. 제거해도 개인 설정은 보존됩니다.
 
 ## 시작하기
@@ -50,17 +50,17 @@
 ### 1. 준비
 
 - Windows 11 x64 PC와 Android 태블릿
-- [.NET 8 Windows Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/8.0)
 - [Virtual Display Driver 공식 릴리스](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases)에서 호환되는 **서명된 MTT VDD** 설치 (최초 1회)
-- [GitHub Actions](https://github.com/SyunChann/DisplaySC/actions/workflows/build.yml)의 성공한 빌드에서 `DisplaySC` artifact 다운로드 및 압축 해제 (GitHub 로그인 필요)
-  - Windows: `pc/` 폴더 전체 유지
-  - Android: `android/DisplaySC-debug.apk` 설치
+- [GitHub Releases](https://github.com/SyunChann/DisplaySC/releases/latest)에서 다운로드
+  - Windows: `DisplaySC-Setup-x64.exe` 설치 (.NET 런타임 포함)
+  - Android: `DisplaySC-Android.apk` 설치 (디버그 서명)
+- 개발용 포터블 빌드는 [GitHub Actions](https://github.com/SyunChann/DisplaySC/actions/workflows/build.yml)의 artifact를 이용할 수 있습니다. 포터블 빌드에는 .NET 8 Desktop Runtime이 필요합니다.
 
 VDD는 한 개의 가상 모니터만 생성하도록 설정합니다. 다른 가상 모니터 프로그램(SuperDisplay 등)을 종료하세요. 드라이버는 이 프로젝트에 포함되지 않습니다.
 
 ### 2. PC에서 실행
 
-1. `pc/TabletDisplay.exe`를 **관리자 권한**으로 실행합니다.
+1. 시작 메뉴 또는 바탕 화면에서 **DisplaySC**를 실행하고 관리자 권한을 승인합니다.
 2. **가상 모니터 자동 생성 및 제거**를 체크합니다.
 3. 해상도 및 주사율, 비트레이트를 선택합니다. 처음에는 1920×1200 / 60Hz로 확인한 뒤 120Hz로 올리세요.
 4. USB 또는 Wi-Fi 연결 방식을 선택하고 **연결 시작**을 누릅니다.

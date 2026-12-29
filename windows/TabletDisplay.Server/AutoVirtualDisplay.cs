@@ -23,6 +23,11 @@ internal sealed class AutoVirtualDisplay
     private string? _deviceId;
     private const uint DnHasProblem = 0x00000400;
     private const uint CmProbDisabled = 22;
+    private const uint CmDrpHardwareId = 0x00000002;
+    private const uint RegMultiSz = 7;
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint CM_Get_DevNode_Registry_PropertyW(uint device, uint property, out uint type,
+        [Out] byte[] buffer, ref uint length, uint flags);
     [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern uint CM_Locate_DevNodeW(out uint device, string instanceId, uint flags);
     [DllImport("cfgmgr32.dll", ExactSpelling = true)]
@@ -47,6 +52,15 @@ internal sealed class AutoVirtualDisplay
     private static void SetDeviceState(string instanceId, string action)
     {
         CheckConfigRet(CM_Locate_DevNodeW(out uint device, instanceId, 0), "장치 조회");
+        // Revalidate the pinned device via native Configuration Manager before every state change.
+        // A stale instance ID, unknown hardware ID or property error must never affect another device.
+        var idsBuffer = new byte[65536];
+        uint length = (uint)idsBuffer.Length;
+        CheckConfigRet(CM_Get_DevNode_Registry_PropertyW(device, CmDrpHardwareId, out uint type, idsBuffer, ref length, 0), "하드웨어 ID 조회");
+        if (type != RegMultiSz || length == 0 || length > idsBuffer.Length || (length & 1) != 0 ||
+            !Encoding.Unicode.GetString(idsBuffer, 0, (int)length).Split('\0', StringSplitOptions.RemoveEmptyEntries)
+                .Any(id => id.Equals(@"Root\MttVDD", StringComparison.OrdinalIgnoreCase) || id.Equals("MttVDD", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("MTT VDD 하드웨어 ID 불일치. 장치를 변경하지 않습니다.");
         uint problem = GetProblem(device);
         ServerLog.Info($"MTT VDD 장치: {instanceId}, 문제 코드={problem}, 요청={action}");
         if (problem != 0 && problem != CmProbDisabled)
@@ -76,9 +90,15 @@ internal sealed class AutoVirtualDisplay
     {
         if (action is not ("probe" or "enable" or "disable"))
             throw new ArgumentException("Unknown device operation");
-        // Check the exact hardware ID and also pin the same device instance each time.
-        string guard = _deviceId == null ? "" : "if ($dev.InstanceId -ne '" + _deviceId.Replace("'", "''") + "') { throw 'MTT device instance changed' }";
-        string script = DeviceScript + "\n" + guard + "\n[Console]::WriteLine($dev.InstanceId)";
+        // Only enumerate once during startup. Subsequent enable/disable calls use the
+        // cached instance ID and revalidate its exact hardware ID via cfgmgr32.
+        if (action != "probe")
+        {
+            string instanceId = _deviceId ?? throw new InvalidOperationException("MTT VDD 장치가 초기화되지 않았습니다.");
+            SetDeviceState(instanceId, action);
+            return instanceId;
+        }
+        string script = DeviceScript + "\n[Console]::WriteLine($dev.InstanceId)";
         var psi = new ProcessStartInfo
         {
             FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe"),
@@ -122,16 +142,17 @@ internal sealed class AutoVirtualDisplay
 
     public async Task DisableAsync(bool cleanup = false)
     {
+        var elapsed = Stopwatch.StartNew();
         CheckSafeTopology(cleanup);
         await CommandAsync("disable");
-        for (int i = 0; i < 40; i++)
+        for (int i = 0; i < 100; i++)
         {
             if (!DisplayTopology.GetActive().Any(t => t.IsKnownVdd))
             {
-                ServerLog.Info("MTT 가상 모니터 비활성화 완료");
+                ServerLog.Info($"MTT 가상 모니터 비활성화 완료 ({elapsed.Elapsed.TotalMilliseconds:F0}ms)");
                 return;
             }
-            await Task.Delay(250);
+            await Task.Delay(100);
         }
         throw new InvalidOperationException("MTT 가상 화면이 아직 활성 상태입니다. 장치 관리자에서 확인하세요.");
     }

@@ -1,5 +1,7 @@
-param([string]$Version = "0.3.0", [switch]$SmokeTest)
+param([string]$Version, [switch]$SmokeTest)
 $ErrorActionPreference = "Stop"
+if (-not $Version) { $Version = (Get-Content (Join-Path $PSScriptRoot "version.txt") -Raw).Trim() }
+if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid installer version: $Version" }
 $root = Split-Path $PSScriptRoot -Parent
 $compiler = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
 if (-not $compiler) {

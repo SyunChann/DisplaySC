@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.0"
+  #error MyAppVersion must be set by build-installer.ps1
 #endif
 #ifndef PayloadDir
   #error PayloadDir must point to the self-contained PC publish directory
