@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Original DisplaySC monogram, designed within the adaptive icon safe area. -->
+    <path android:pathData="M31,31 H77 Q82,31 82,36 V68 Q82,73 77,73 H31 Q26,73 26,68 V36 Q26,31 31,31 Z"
+        android:fillColor="#152F42" android:strokeColor="#62E6D0" android:strokeWidth="2.8"
+        android:strokeLineJoin="round" />
+    <path android:pathData="M54,74 V80 M43,80 H65"
+        android:strokeColor="#62E6D0" android:strokeWidth="3.2"
+        android:strokeLineCap="round" />
+    <path android:pathData="M48,42 H40 Q34,42 34,48 Q34,52 41,54 Q48,56 48,61 Q48,65 42,65 H34"
+        android:strokeColor="#F4F8FC" android:strokeWidth="4.8"
+        android:strokeLineCap="round" android:strokeLineJoin="round" />
+    <path android:pathData="M73,43 H66 Q56,43 56,54 Q56,65 66,65 H73"
+        android:strokeColor="#62E6D0" android:strokeWidth="4.8"
+        android:strokeLineCap="round" android:strokeLineJoin="round" />
+</vector>
