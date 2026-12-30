@@ -61,6 +61,7 @@ internal static partial class Program
         bool timer = timeBeginPeriod(1) == 0;
         Task? producer = null;
         RawFrame? pending = null;
+        Exception? primaryFailure = null;
 
         try
         {
@@ -72,16 +73,12 @@ internal static partial class Program
             BitConverter.TryWriteBytes(header.AsSpan(12), height);
             BitConverter.TryWriteBytes(header.AsSpan(16), opt.Fps);
             BitConverter.TryWriteBytes(header.AsSpan(20), opt.BitrateMbps * 1_000_000);
-            using (var handshake = CancellationTokenSource.CreateLinkedTokenSource(token))
-            {
-                handshake.CancelAfter(TimeSpan.FromSeconds(3));
-                await stream.WriteAsync(header, handshake.Token);
-            }
+            await WritePacketAsync(stream, header, ReadOnlyMemory<byte>.Empty, token);
 
             producer = Task.Factory.StartNew(() =>
             {
                 // DXGI context exclusively belongs to this worker.
-                using var capture = new DesktopCapture(display, opt.Conversion);
+                using var capture = new RecoveringCapture(display, opt.Conversion, token);
                 long interval = Stopwatch.Frequency / opt.Fps;
                 long next = Stopwatch.GetTimestamp();
                 long lastTopology = 0;
@@ -133,10 +130,7 @@ internal static partial class Program
                     BitConverter.TryWriteBytes(fh.AsSpan(4), pts);
                     fh[12] = key ? (byte)1 : (byte)0;
                     long before = PtsNow();
-                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    timeout.CancelAfter(TimeSpan.FromSeconds(3));
-                    await stream.WriteAsync(fh, timeout.Token);
-                    await stream.WriteAsync(data, timeout.Token);
+                    await WritePacketAsync(stream, fh, data, token);
                     sendUs += PtsNow() - before;
                     ageUs += Math.Max(0, PtsNow() - pts);
                     sent++;
@@ -188,11 +182,21 @@ internal static partial class Program
                 if (!fed) await Task.Delay(1, token);
             }
         }
+        catch (Exception ex)
+        {
+            primaryFailure = ex;
+            throw;
+        }
         finally
         {
             session.Cancel();
             if (pending != null) mailbox.Return(pending.Buffer);
             try { if (producer != null) await producer; }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception ex) when (primaryFailure != null)
+            {
+                if (!ReferenceEquals(ex, primaryFailure)) ServerLog.Warn("캡처 작업 종료 중 추가 오류: " + ex.Message);
+            }
             finally
             {
                 var last = mailbox.Take();

@@ -60,6 +60,7 @@
                                 <TextBlock Text="GPU 모드는 NV12 변환만 GPU로 수행합니다." FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,0,0,8"/>
                                 <CheckBox x:Name="LowLatencyBox" IsChecked="True" Content="저지연 파이프라인 (실험)" Foreground="{StaticResource Ink}"/>
                                 <TextBlock Text="문제가 생기면 체크 해제 후 다시 연결하세요." Foreground="{StaticResource Muted}" TextWrapping="Wrap" FontSize="11" Margin="0,4,0,8"/>
+                                <CheckBox x:Name="KeepAwakeBox" IsChecked="True" Content="연결 중 PC 절전 및 화면 꺼짐 방지" Foreground="{StaticResource Ink}" Margin="0,0,0,8"/>
                                 <WrapPanel><Button Content="새로고침" Click="RefreshClick" Margin="0,0,6,5"/><Button Content="Windows 화면 설정" Click="SettingsClick" Margin="0,0,6,5"/><Button Content="VDD 설치 안내" Click="DriverClick" Margin="0,0,0,5"/></WrapPanel>
                             </StackPanel>
                         </Expander>

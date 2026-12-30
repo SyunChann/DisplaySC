@@ -43,6 +43,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var statsExpanded = false
     private var hasVideo = false
     private lateinit var lowLatencyOutput: CheckBox
+    private lateinit var autoReconnect: CheckBox
+    private var foreground = false
+    private var retryTask: Runnable? = null
+    private var retryCount = 0
+    private val maxRetries = 3
     @Volatile private var active: Session? = null
     @Volatile private var surfaceReady = false
     private var videoWidth = 0
@@ -92,11 +97,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         code = EditText(this).apply { hint = "PC 연결 코드 6자리"; inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD; setSingleLine(); setTextColor(Color.WHITE) }
         status = TextView(this).apply { setTextColor(Color.LTGRAY) }
         lowLatencyOutput = CheckBox(this).apply { text = "저지연 출력 (밀린 디코딩 화면만 교체)"; setTextColor(Color.WHITE); isChecked = prefs.getBoolean("low_latency_output", true) }
+        autoReconnect = CheckBox(this).apply { text = "연결 끊김 시 자동 재연결"; setTextColor(Color.WHITE); isChecked = prefs.getBoolean("auto_reconnect", true) }
         panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(16), dp(24), dp(16)); setBackgroundColor(Color.rgb(16,24,39))
             addView(TextView(this@MainActivity).apply { text = "DisplaySC"; textSize = 30f; setTextColor(Color.WHITE) })
             addView(TextView(this@MainActivity).apply { text = "태블릿 전용 확장 모니터\nUSB: 127.0.0.1  /  Wi-Fi: PC에 표시된 주소"; setTextColor(Color.LTGRAY) })
-            addView(ip); addView(code); addView(lowLatencyOutput)
+            addView(ip); addView(code); addView(lowLatencyOutput); addView(autoReconnect)
             addView(Button(this@MainActivity).apply { text = "연결"; setOnClickListener { connect() } })
             addView(status)
         }
@@ -149,12 +155,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             surfaceView.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.CENTER)
     }
     private fun connect() {
-        if (active != null) return
+        if (active != null || retryTask != null) return
         if (!surfaceReady || !surfaceView.holder.surface.isValid) { status.text = "화면 준비 중입니다. 잠시 후 다시 연결하세요."; return }
         val address = ip.text.toString().trim(); val token = code.text.toString().trim()
         if (address.split('.').let { it.size != 4 || it.any { x -> x.toIntOrNull()?.let { n -> n !in 0..255 } ?: true } } || !Regex("[0-9]{6}").matches(token)) { status.text = "IPv4 주소와 6자리 코드를 입력하세요."; return }
         val lowLatency = lowLatencyOutput.isChecked
-        prefs.edit().putString("pc_ip", address).putBoolean("low_latency_output", lowLatency).apply()
+        val retry = autoReconnect.isChecked
+        prefs.edit().putString("pc_ip", address).putBoolean("low_latency_output", lowLatency).putBoolean("auto_reconnect", retry).apply()
+        retryCount = 0
+        startSession(address, token, lowLatency, retry)
+    }
+    private fun startSession(address: String, token: String, lowLatency: Boolean, retry: Boolean) {
         val session = Session(); active = session
         hideKeyboard()
         videoCover.visibility = View.VISIBLE
@@ -162,16 +173,38 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         panel.visibility = View.GONE; stats.visibility = View.VISIBLE; stats.text = "연결 중…"; disconnect.visibility = View.VISIBLE
         statsToggle.visibility = View.VISIBLE
         setSystemBars(true)
-        thread(name = "DisplaySC-decoder") { stream(session, address, token, lowLatency) }
+        thread(name = "DisplaySC-decoder") { stream(session, address, token, lowLatency, retry) }
     }
     private fun stop(message: String) {
-        val session = active
-        if (session == null) return
-        if (!session.stopped) session.stopReason = message
+        retryTask?.let {
+            root.removeCallbacks(it); retryTask = null; retryCount = 0
+            if (!isDestroyed) restore(message)
+        }
+        val session = active ?: return
+        // Explicit stop must win even if the network worker already closed its socket.
+        session.stopReason = message
         session.close()
         videoCover.visibility = View.VISIBLE
         stats.text = message
         // Wait for worker finalization before allowing another decoder on the same Surface.
+    }
+    private fun scheduleRetry(address: String, token: String, lowLatency: Boolean, retry: Boolean, message: String) {
+        val attempt = ++retryCount
+        val delay = 2000L * (1L shl (attempt - 1))
+        videoCover.visibility = View.VISIBLE
+        hasVideo = false; statsExpanded = false
+        panel.visibility = View.GONE; stats.visibility = View.VISIBLE
+        stats.text = "$message\n자동 재연결 $attempt/$maxRetries · ${delay / 1000}초 후"
+        disconnect.visibility = View.VISIBLE; statsToggle.visibility = View.GONE
+        val task = Runnable {
+            retryTask = null
+            if (!foreground || isDestroyed || !surfaceReady || !surfaceView.holder.surface.isValid) {
+                retryCount = 0
+                if (!isDestroyed) restore("화면 준비가 되지 않아 재연결을 종료했습니다.")
+            } else startSession(address, token, lowLatency, retry)
+        }
+        retryTask = task
+        root.postDelayed(task, delay)
     }
     @Suppress("DEPRECATION")
     private fun restore(message: String) {
@@ -204,10 +237,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         videoWidth = width; videoHeight = height
         fitVideo()
     }
-    private fun stream(s: Session, address: String, token: String, lowLatency: Boolean) {
+    private fun stream(s: Session, address: String, token: String, lowLatency: Boolean, retry: Boolean) {
         var codec: MediaCodec? = null
         var failure = "연결이 종료되었습니다."
         var stage = "PC 접속"
+        var authenticated = false
+        var playbackStartedNs = 0L
         var reader: Thread? = null
         var renderThread: HandlerThread? = null
         val queue = ArrayBlockingQueue<Packet>(4)
@@ -215,6 +250,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val readerError = java.util.concurrent.atomic.AtomicReference<String?>(null)
         try {
             s.socket.tcpNoDelay = true
+            s.socket.keepAlive = true
             s.socket.connect(InetSocketAddress(address, 47800), 5000)
             stage = "인증 및 가상 모니터 준비"
             runOnUiThread { if (active === s && !s.stopped) stats.text = "PC 접속 완료 · 가상 모니터 준비 중…" }
@@ -227,6 +263,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             h.position(4); require(h.short.toInt() == 2 && h.short.toInt() == 1) { "서버/앱 버전 불일치" }
             val width = h.int; val height = h.int; val fps = h.int; val bitrate = h.int
             require(width in 2..3840 && height in 2..2160 && width % 2 == 0 && height % 2 == 0 && fps in 1..144 && bitrate in 1_000_000..200_000_000)
+            authenticated = true
             s.socket.soTimeout = 0
             stage = "첫 영상 수신"
             runOnUiThread { if (active === s && !s.stopped) setMode(width, height, fps) }
@@ -292,6 +329,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }, Handler(callbackThread.looper))
             decoder.start()
             stage = "영상 재생"
+            playbackStartedNs = System.nanoTime()
             val decoderName = decoder.name
             val info = MediaCodec.BufferInfo()
             var pending: Packet? = first
@@ -401,7 +439,26 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             try { codec?.release() } catch (_: Exception) {}
             renderThread?.quitSafely()
             try { renderThread?.join(500) } catch (_: Exception) {}
-            runOnUiThread { if (active === s) { active = null; if (!isDestroyed) restore(s.stopReason ?: failure) } }
+            val stablePlayback = playbackStartedNs != 0L && System.nanoTime() - playbackStartedNs >= 30_000_000_000L
+            runOnUiThread {
+                if (active === s) {
+                    active = null
+                    if (!isDestroyed) {
+                        val manual = s.stopReason
+                        if (stablePlayback) retryCount = 0
+                        // Retry only a previously authenticated connection, or an in-progress retry.
+                        // Initial wrong pairing codes/addresses do not enter an automatic retry loop.
+                        if (manual == null && retry && (authenticated || retryCount > 0) &&
+                            foreground && surfaceReady && retryCount < maxRetries) {
+                            scheduleRetry(address, token, lowLatency, retry, failure)
+                        } else {
+                            val exhausted = retryCount >= maxRetries
+                            retryCount = 0
+                            restore(manual ?: if (exhausted) "$failure\n자동 재연결 횟수를 초과했습니다." else failure)
+                        }
+                    }
+                }
+            }
         }
     }
     // Extract Annex-B SPS/PPS including their start codes for MediaCodec.
@@ -417,7 +474,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             if (kind == 7 || kind == 8) kind to data.copyOfRange(at, starts.getOrNull(index+1)?.first ?: data.size) else null
         }.toMap()
     }
-    override fun onPause() { stop("앱이 백그라운드로 전환되었습니다."); super.onPause() }
-    override fun onDestroy() { active?.close(); super.onDestroy() }
-    @Deprecated("Deprecated in Java") override fun onBackPressed() { if (active != null) stop("연결 종료") else super.onBackPressed() }
+    override fun onResume() { super.onResume(); foreground = true }
+    override fun onPause() { foreground = false; stop("앱이 백그라운드로 전환되었습니다."); super.onPause() }
+    override fun onDestroy() {
+        foreground = false
+        retryTask?.let { root.removeCallbacks(it) }; retryTask = null
+        active?.let { it.stopReason = "앱 종료"; it.close() }
+        super.onDestroy()
+    }
+    @Deprecated("Deprecated in Java") override fun onBackPressed() { if (active != null || retryTask != null) stop("연결 종료") else super.onBackPressed() }
 }

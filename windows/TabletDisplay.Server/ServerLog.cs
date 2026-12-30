@@ -1,9 +1,12 @@
-// 콘솔 + exe 옆 server.log 동시 기록. 창이 닫혀도 원인이 파일에 남게 한다.
+// 콘솔 + LocalAppData server.log 동시 기록. 창이 닫혀도 원인이 파일에 남게 한다.
+using System.Text;
 internal static class ServerLog
 {
     private static readonly object Gate = new();
     private static readonly string LogPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DisplaySC", "server.log");
     private static bool _fileFailed;
+    private static bool _prepared;
+    private static readonly Encoding Utf8Bom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: true);
 
     public static string FilePath => LogPath;
 
@@ -21,7 +24,28 @@ internal static class ServerLog
         {
             try { (error ? Console.Error : Console.Out).WriteLine(line); } catch { /* 콘솔 없음 */ }
             if (_fileFailed) return;
-            try { Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!); File.AppendAllText(LogPath, line + Environment.NewLine); }
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!);
+                if (!_prepared)
+                {
+                    // Keep the entire old log intact; never insert a BOM into an existing file.
+                    if (File.Exists(LogPath) && new FileInfo(LogPath).Length > 0)
+                    {
+                        bool hasBom;
+                        using (var read = File.OpenRead(LogPath))
+                            hasBom = read.ReadByte() == 0xEF && read.ReadByte() == 0xBB && read.ReadByte() == 0xBF;
+                        if (!hasBom)
+                        {
+                            var archive = Path.Combine(Path.GetDirectoryName(LogPath)!,
+                                $"server.pre-v033-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.log");
+                            File.Move(LogPath, archive);
+                        }
+                    }
+                    _prepared = true;
+                }
+                File.AppendAllText(LogPath, line + Environment.NewLine, Utf8Bom);
+            }
             catch
             {
                 _fileFailed = true;
