@@ -24,6 +24,11 @@ internal sealed class AutoVirtualDisplay
     private const uint DnHasProblem = 0x00000400;
     private const uint CmProbDisabled = 22;
     private const uint CmDrpHardwareId = 0x00000002;
+    private const uint CmDrpConfigFlags = 0x0000000B;
+    private const uint CmDisablePersist = 0x00000008; // CM_DISABLE_PERSIST (Windows 10+)
+    private const uint ConfigFlagDisabled = 0x00000001;
+    private const uint CrNoSuchValue = 0x00000025;
+    private const uint RegDword = 4;
     private const uint RegMultiSz = 7;
     [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern uint CM_Get_DevNode_Registry_PropertyW(uint device, uint property, out uint type,
@@ -49,6 +54,19 @@ internal sealed class AutoVirtualDisplay
         return (status & DnHasProblem) != 0 ? problem : 0;
     }
 
+    // Read-only check: let Configuration Manager manage the persistent PnP flag.
+    private static bool IsPersistentlyDisabled(uint device)
+    {
+        var buffer = new byte[sizeof(uint)];
+        uint length = (uint)buffer.Length;
+        uint cr = CM_Get_DevNode_Registry_PropertyW(device, CmDrpConfigFlags, out uint type, buffer, ref length, 0);
+        if (cr == CrNoSuchValue) return false;
+        CheckConfigRet(cr, "비활성화 유지 설정 조회");
+        if (type != RegDword || length != sizeof(uint))
+            throw new InvalidOperationException("MTT VDD ConfigFlags 형식 오류");
+        return (BitConverter.ToUInt32(buffer, 0) & ConfigFlagDisabled) != 0;
+    }
+
     private static void SetDeviceState(string instanceId, string action)
     {
         CheckConfigRet(CM_Locate_DevNodeW(out uint device, instanceId, 0), "장치 조회");
@@ -67,9 +85,15 @@ internal sealed class AutoVirtualDisplay
             throw new InvalidOperationException($"MTT VDD 장치 문제 코드: {problem}");
         if (action == "enable" && problem == CmProbDisabled)
             CheckConfigRet(CM_Enable_DevNode(device, 0), "활성화");
-        else if (action == "disable" && problem == 0)
-            // Non-persistent: normal reboot permits Windows to restore the device.
-            CheckConfigRet(CM_Disable_DevNode(device, 0), "비활성화");
+        else if (action == "disable")
+        {
+            // Persist across reboot, including migration from a previous temporary disable.
+            if (problem == 0 || !IsPersistentlyDisabled(device))
+                CheckConfigRet(CM_Disable_DevNode(device, CmDisablePersist), "지속 비활성화");
+            if (!IsPersistentlyDisabled(device))
+                throw new InvalidOperationException("MTT VDD 재부팅 후 비활성화 유지 설정을 확인하지 못했습니다.");
+            ServerLog.Info("MTT VDD 비활성화 유지 설정 확인 (재부팅 후에도 적용)");
+        }
     }
 
     public static void RequireAdministrator()
