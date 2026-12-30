@@ -11,18 +11,18 @@ internal sealed class SecurePairing : IDisposable
     private readonly X509Certificate2 cert;
     private readonly string tokenPath;
     public string Fingerprint => Convert.ToHexString(cert.GetCertHash(HashAlgorithmName.SHA256));
-    private SecurePairing(X509Certificate2 certificate, string path) { cert = certificate; tokenPath = path; }
-    public SecurePairing()
+    public SecurePairing() : this(Subject, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DisplaySC", "paired-device.sha256")) { }
+    private SecurePairing(string subject, string path)
     {
-        tokenPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DisplaySC", "paired-device.sha256");
+        tokenPath = path;
         using var store = new X509Store(StoreName.My, StoreLocation.CurrentUser);
         store.Open(OpenFlags.ReadWrite);
-        var matches = store.Certificates.Find(X509FindType.FindBySubjectDistinguishedName, Subject, false);
+        var matches = store.Certificates.Find(X509FindType.FindBySubjectDistinguishedName, subject, false);
         var existing = matches.Cast<X509Certificate2>().Where(c => c.HasPrivateKey && c.NotBefore <= DateTime.Now && c.NotAfter > DateTime.Now.AddDays(1))
             .OrderByDescending(c => c.NotAfter).FirstOrDefault();
         if (existing != null) { cert = existing; return; }
         using var rsa = RSA.Create(2048);
-        var req = new CertificateRequest(Subject, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var req = new CertificateRequest(subject, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
         req.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment, true));
         var oid = new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") };
@@ -84,11 +84,9 @@ internal sealed class SecurePairing : IDisposable
     }
     public static async Task SelfTestAsync()
     {
-        using var rsa = RSA.Create(2048);
-        var req = new CertificateRequest("CN=DisplaySC test", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-        var certificate = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddDays(1));
+        string subject = "CN=DisplaySC CI " + Guid.NewGuid().ToString("N");
         string path = Path.Combine(Path.GetTempPath(), "DisplaySC-test-" + Guid.NewGuid().ToString("N"));
-        using var pairing = new SecurePairing(certificate, path);
+        using var pairing = new SecurePairing(subject, path);
         try
         {
             async Task<byte[]?> Attempt(byte kind, byte[] value, bool expected)
@@ -102,8 +100,10 @@ internal sealed class SecurePairing : IDisposable
                     await client.ConnectAsync(System.Net.IPAddress.Loopback, ((System.Net.IPEndPoint)listener.LocalEndpoint).Port, timeout.Token);
                     using var accepted = await listener.AcceptTcpClientAsync(timeout.Token);
                     var serverAuth = Task.Run(async () => {
-                        using var server = await pairing.OpenAsync(accepted.GetStream(), timeout.Token);
-                        return await pairing.AuthenticateAsync(server, "123456", timeout.Token);
+                        try {
+                            using var server = await pairing.OpenAsync(accepted.GetStream(), timeout.Token);
+                            return await pairing.AuthenticateAsync(server, "123456", timeout.Token);
+                        } catch (Exception ex) { ServerLog.Exception("TLS self-test server", ex); throw; }
                     });
                     using var tls = new SslStream(client.GetStream(), false, (_, remote, _, _) =>
                         remote != null && Convert.ToHexString(remote.GetCertHash(HashAlgorithmName.SHA256)) == pairing.Fingerprint);
@@ -135,7 +135,12 @@ internal sealed class SecurePairing : IDisposable
                 throw new InvalidOperationException("LAN scope test failed");
             ServerLog.Info("Secure pairing self-test passed: TLS pin, temporary/code authentication, saved token, revocation, LAN scope.");
         }
-        finally { File.Delete(path); }
+        finally {
+            File.Delete(path);
+            using var store = new X509Store(StoreName.My, StoreLocation.CurrentUser);
+            store.Open(OpenFlags.ReadWrite);
+            store.Remove(pairing.cert);
+        }
     }
     public void Dispose() => cert.Dispose();
 }
