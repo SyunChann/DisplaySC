@@ -45,7 +45,7 @@ internal static partial class Program
     [DllImport("winmm.dll")] private static extern uint timeBeginPeriod(uint period);
     [DllImport("winmm.dll")] private static extern uint timeEndPeriod(uint period);
 
-    private static async Task StreamPipelinedAsync(TcpClient client, DisplayInfo display,
+    private static async Task StreamPipelinedAsync(Stream stream, DisplayInfo display,
         int width, int height, Options opt, CancellationToken ct)
     {
         ServerLog.Info($"저지연 파이프라인: {width}x{height} @{opt.Fps}, 원본 최신 1장, TCP v2");
@@ -53,7 +53,6 @@ internal static partial class Program
         ServerLog.Info($"인코더: {encoder.Description}");
         using var session = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var token = session.Token;
-        var stream = client.GetStream();
         var mailbox = new RawMailbox(checked(width * height * 3 / 2));
         var captureStats = new CaptureCounters();
         long start = Stopwatch.GetTimestamp();

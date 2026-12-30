@@ -100,6 +100,7 @@ internal static partial class Program
             if (args.Length == 1 && args[0] == "--test-gpu") { GpuNv12Converter.SelfTest(); return 0; }
             if (args.Length == 1 && args[0] == "--test-window-layout") { WindowPlacementSnapshot.SelfTest(); return 0; }
             if (args.Length == 1 && args[0] == "--test-virtual-placement") { VirtualPlacement.SelfTest(); return 0; }
+            if (args.Length == 1 && args[0] == "--test-pairing") { await SecurePairing.SelfTestAsync(); return 0; }
             if (args.Length == 1 && args[0] == "--test-reconnect") { await PeerMonitor.SelfTestAsync(); return 0; }
             return await RunAsync(args);
         }
@@ -178,8 +179,17 @@ internal static partial class Program
 
         if (!IPAddress.TryParse(opt.Bind, out var bind) || bind.AddressFamily != AddressFamily.InterNetwork || bind.Equals(IPAddress.Any))
             throw new ArgumentException("--bind에는 실제 IPv4 주소 또는 127.0.0.1을 입력하세요.");
+        using var pairing = new SecurePairing();
+        ServerLog.Info("TLS 인증 지문: " + pairing.Fingerprint[..16]);
         var listener = new TcpListener(bind, opt.Port);
         listener.Start();
+        LanDiscovery? discovery = null;
+        if (!IPAddress.IsLoopback(bind))
+        {
+            try { discovery = new LanDiscovery(bind, pairing.Fingerprint, opt.Port); ServerLog.Info("LAN PC 검색 UDP 47801 활성화"); }
+            catch (Exception ex) { ServerLog.Warn("LAN PC 검색을 시작하지 못했습니다. 수동 IP 연결 가능: " + ex.Message); }
+        }
+        using var discoveryLease = discovery;
         ServerLog.Info($"TCP {bind}:{opt.Port} 대기 중. 태블릿 앱에서 이 PC의 IP를 입력하세요. (종료: Ctrl+C)");
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
@@ -241,6 +251,7 @@ internal static partial class Program
                 List<DisplayInfo>? sessionDisplays = null;
                 using var session = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
                 PeerMonitor? peer = null;
+                System.Net.Security.SslStream? secure = null;
                 bool authenticated = false, streaming = false, transportFailure = false;
                 try
                 {
@@ -249,11 +260,10 @@ internal static partial class Program
                     ServerLog.Info($"클라이언트 연결: {client.Client.RemoteEndPoint}");
                     using (var authTimeout = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
                     {
-                        double remaining = heldVdd ? Math.Min(5, RemainingGrace()) : 5;
+                        double remaining = heldVdd ? Math.Min(8, RemainingGrace()) : 8;
                         authTimeout.CancelAfter(TimeSpan.FromSeconds(Math.Max(0.001, remaining)));
-                        var auth = new byte[6];
-                        await client.GetStream().ReadExactlyAsync(auth, authTimeout.Token);
-                        if (!CryptographicOperations.FixedTimeEquals(auth, Encoding.ASCII.GetBytes(opt.Token)))
+                        secure = await pairing.OpenAsync(client.GetStream(), authTimeout.Token);
+                        if (!await pairing.AuthenticateAsync(secure, opt.Token, authTimeout.Token))
                         {
                             ServerLog.Warn("연결 코드 불일치");
                             // Preserve the existing pairing rate limit without extending grace.
@@ -262,7 +272,7 @@ internal static partial class Program
                         }
                     }
                     authenticated = true;
-                    peer = new PeerMonitor(client, session);
+                    peer = new PeerMonitor(secure!, session);
                     if (auto != null)
                     {
                         DisplayTopology.Target? target = heldVdd && heldTarget != null && RemainingGrace() > 0
@@ -293,8 +303,8 @@ internal static partial class Program
                         throw new InvalidOperationException("가상 화면 연결이 변경되었습니다. 서버를 다시 시작하세요.");
                     session.Token.ThrowIfCancellationRequested();
                     streaming = true;
-                    if (opt.Serial) await StreamToClientAsync(client, display, outW, outH, opt, session.Token);
-                    else await StreamPipelinedAsync(client, display, outW, outH, opt, session.Token);
+                    if (opt.Serial) await StreamToClientAsync(secure!, display, outW, outH, opt, session.Token);
+                    else await StreamPipelinedAsync(secure!, display, outW, outH, opt, session.Token);
                     transportFailure = peer.EndedUnexpectedly;
                     ServerLog.Info("세션 종료: " + peer.Description);
                 }
@@ -314,6 +324,7 @@ internal static partial class Program
                     session.Cancel();
                     client.Dispose();
                     if (peer != null) await peer.Completion;
+                    secure?.Dispose();
                     if (sessionDisplays != null)
                     {
                         foreach (var d in sessionDisplays) d.Output.Dispose();
@@ -368,14 +379,13 @@ internal static partial class Program
         return list;
     }
 
-    private static async Task StreamToClientAsync(TcpClient client, DisplayInfo display, int outW, int outH, Options opt, CancellationToken ct)
+    private static async Task StreamToClientAsync(Stream stream, DisplayInfo display, int outW, int outH, Options opt, CancellationToken ct)
     {
         ServerLog.Info($"세션 시작: 캡처 {display.Describe()} -> {outW}x{outH} @{opt.Fps}fps");
         using var capture = new RecoveringCapture(display, opt.Conversion, ct);
         ServerLog.Info("DXGI 캡처 초기화 완료");
         using var encoder = new H264Encoder(outW, outH, opt.Fps, opt.BitrateMbps * 1_000_000);
         ServerLog.Info($"인코더: {encoder.Description}");
-        var stream = client.GetStream();
 
         // 핸드셰이크 헤더 (docs/PROTOCOL.md)
         var header = new byte[24];

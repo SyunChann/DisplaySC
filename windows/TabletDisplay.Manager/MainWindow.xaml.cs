@@ -33,7 +33,7 @@ public partial class MainWindow : Window
     private Forms.ToolStripMenuItem? trayStop;
     private Drawing.Icon? trayIcon;
     private Forms.ContextMenuStrip? trayMenu;
-    private string? pairAddress, pairToken;
+    private string? pairAddress, pairToken, pairFingerprint;
     private static readonly Regex Performance = new(@"전송 (?<fps>[0-9.,]+)fps, (?:인코딩 평균 [0-9.,]+ms, 전송 )?(?<mbps>[0-9.,]+)Mbps", RegexOptions.CultureInvariant);
     private static readonly Regex Processing = new(@"캡처~전송 호출 완료 (?<ms>[0-9.,]+)ms", RegexOptions.CultureInvariant);
     private const string Port = "tcp:47800";
@@ -327,7 +327,7 @@ public partial class MainWindow : Window
     private void CopyClick(object sender, RoutedEventArgs e)
     {
         if (pairAddress == null || pairToken == null) return;
-        try { Clipboard.SetText($"PC 주소: {pairAddress}\n연결 코드: {pairToken}"); }
+        try { Clipboard.SetText($"PC 주소: {pairAddress}\n연결 코드: {pairToken}\n인증 지문: {pairFingerprint}"); }
         catch (Exception ex) { Log("복사 실패: " + ex.Message); LogExpander.IsExpanded = true; }
     }
     private void Refresh()
@@ -369,7 +369,18 @@ public partial class MainWindow : Window
     {
         if (IpBox == null || ConnectInfo == null) return;
         IpBox.IsEnabled = !Usb;
-        ConnectInfo.Text = Usb ? "USB 디버깅 승인 필요 · 태블릿 주소 127.0.0.1" : "신뢰할 수 있는 LAN에서만 사용 (영상 암호화 없음)";
+        ConnectInfo.Text = Usb ? "USB 디버깅 승인 필요 · 태블릿 주소 127.0.0.1" : "같은 LAN · 자동 검색 지원 · TLS 암호화";
+    }
+    private void RevokeClick(object sender, RoutedEventArgs e)
+    {
+        if (server != null || busy) return;
+        if (MessageBox.Show("등록된 태블릿의 자동 인증을 해제할까요? 다음 연결에는 새 코드와 지문이 필요합니다.", "DisplaySC", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
+        try
+        {
+            File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DisplaySC", "paired-device.sha256"));
+            MessageBox.Show("등록된 태블릿을 해제했습니다.", "DisplaySC");
+        }
+        catch (Exception ex) { MessageBox.Show("등록 해제 실패: " + ex.Message, "DisplaySC"); }
     }
     private void RefreshClick(object sender, RoutedEventArgs e) => Refresh();
     private void SettingsClick(object sender, RoutedEventArgs e) => Open("ms-settings:display");
@@ -391,7 +402,7 @@ public partial class MainWindow : Window
     {
         if (exitRequested || busy || server != null) return;
         saveTimer.Stop(); SaveSettings();
-        busy = true; StartButton.IsEnabled = false; LockSettings(true); ClearMetrics(); SetStatus("준비 중", "#F7D58B");
+        busy = true; StartButton.IsEnabled = false; LockSettings(true); RevokeButton.IsEnabled = false; pairFingerprint = null; ClearMetrics(); SetStatus("준비 중", "#F7D58B");
         PairInfo.Text = "서버 준비 중…";
         try
         {
@@ -447,12 +458,17 @@ public partial class MainWindow : Window
             process.OutputDataReceived += (_, a) => {
                 if (a.Data == null) return;
                 Log(a.Data, process);
+                if (a.Data.Contains("TLS 인증 지문: "))
+                {
+                    var fingerprint = Regex.Match(a.Data, @"TLS 인증 지문: ([A-F0-9]{16})");
+                    if (fingerprint.Success) Dispatcher.BeginInvoke(new Action(() => { if (ReferenceEquals(server, process)) pairFingerprint = fingerprint.Groups[1].Value; }));
+                }
                 if (a.Data.Contains($"TCP {bind}:47800 대기 중"))
                     Dispatcher.BeginInvoke(new Action(() => {
                         if (ReferenceEquals(server, process))
                         {
                             pairAddress = bind; pairToken = token;
-                            PairInfo.Text = $"{(Usb ? "USB" : "Wi-Fi")} · 주소: {bind}\n연결 코드: {token}";
+                            PairInfo.Text = $"{(Usb ? "USB" : "Wi-Fi")} · 주소: {bind}\n연결 코드: {token}\n인증 지문: {pairFingerprint}";
                             CopyButton.IsEnabled = true;
                             SetStatus("연결 대기", "#F7D58B");
                         }
@@ -504,7 +520,7 @@ public partial class MainWindow : Window
     }
     private void Reset()
     {
-        pairAddress = pairToken = null; CopyButton.IsEnabled = false;
+        pairAddress = pairToken = pairFingerprint = null; RevokeButton.IsEnabled = true; CopyButton.IsEnabled = false;
         PairInfo.Text = "연결 시작 후 태블릿에 주소와 코드 입력";
         StopButton.IsEnabled = false; StartButton.IsEnabled = !busy;
         LockSettings(false); ClearMetrics(); SetStatus("대기 중", "#A5BCCB"); Refresh();

@@ -37,6 +37,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var panel: LinearLayout
     private lateinit var ip: EditText
     private lateinit var code: EditText
+    private lateinit var pin: EditText
+    private lateinit var rememberPc: CheckBox
+    private lateinit var scanButton: Button
     private lateinit var status: TextView
     private lateinit var versionLabel: TextView
     private lateinit var themeButton: Button
@@ -63,7 +66,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         @Volatile var stopped = false
         @Volatile var stopReason: String? = null
         @Volatile var authSent = false
-        fun close() { stopped = true; try { socket.close() } catch (_: Exception) {} }
+        @Volatile var tls: javax.net.ssl.SSLSocket? = null
+        fun close() { stopped = true; try { socket.close() } catch (_: Exception) {}; try { tls?.close() } catch (_: Exception) {} }
     }
     private data class Packet(val data: ByteArray, val pts: Long, val key: Boolean, val receivedNs: Long)
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
@@ -101,7 +105,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             setMargins(0,0,dp(54),dp(10))
         })
         ip = EditText(this).apply { hint = "PC IPv4 주소"; setSingleLine(); setText(prefs.getString("pc_ip", "127.0.0.1")); setTextColor(Color.WHITE) }
-        code = EditText(this).apply { hint = "PC 연결 코드 6자리"; inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD; setSingleLine(); setTextColor(Color.WHITE) }
+        code = EditText(this).apply { hint = "연결 코드 6자리 (등록된 PC는 생략)"; inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD; setSingleLine(); setTextColor(Color.WHITE) }
+        pin = EditText(this).apply {
+            hint = "PC 인증 지문 16자리"; setSingleLine()
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+            setText(PairingStore.load(prefs)?.fingerprint?.take(16) ?: "")
+        }
+        rememberPc = CheckBox(this).apply { text = "이 PC 기억하기 (코드 없이 연결)"; isChecked = true }
         status = TextView(this).apply { setTextColor(Color.LTGRAY) }
         lowLatencyOutput = CheckBox(this).apply { text = "저지연 출력 (밀린 디코딩 화면만 교체)"; setTextColor(Color.WHITE); isChecked = prefs.getBoolean("low_latency_output", true) }
         autoReconnect = CheckBox(this).apply { text = "연결 끊김 시 자동 재연결"; setTextColor(Color.WHITE); isChecked = prefs.getBoolean("auto_reconnect", true) }
@@ -121,12 +131,29 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 addView(updateButton, LinearLayout.LayoutParams(0, -2, 1f))
                 addView(Button(this@MainActivity).apply { text = "다운로드"; setOnClickListener { openRelease() } }, LinearLayout.LayoutParams(0, -2, 1f))
             })
-            addView(TextView(this@MainActivity).apply { text = "태블릿 전용 확장 모니터\nUSB: 127.0.0.1  /  Wi-Fi: PC에 표시된 주소"; setTextColor(Color.LTGRAY) })
-            addView(ip); addView(code); addView(lowLatencyOutput); addView(autoReconnect)
+            addView(TextView(this@MainActivity).apply { text = "태블릿 전용 확장 모니터\nUSB: 127.0.0.1  /  Wi-Fi: PC 자동 검색"; setTextColor(Color.LTGRAY) })
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                scanButton = Button(this@MainActivity).apply { text = "PC 자동 검색"; setOnClickListener { scanPc() } }
+                addView(scanButton, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(Button(this@MainActivity).apply {
+                    text = "등록 삭제"; setOnClickListener {
+                        PairingStore.clear(prefs); pin.setText(""); code.setText(""); status.text = "저장된 PC 등록을 삭제했습니다."
+                    }
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+            })
+            addView(ip)
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(code, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(pin, LinearLayout.LayoutParams(0, -2, 1f))
+            })
+            addView(rememberPc); addView(lowLatencyOutput); addView(autoReconnect)
             addView(Button(this@MainActivity).apply { text = "연결"; setOnClickListener { connect() } })
             addView(status)
         }
-        root.addView(panel, FrameLayout.LayoutParams(min(resources.displayMetrics.widthPixels, dp(540)), -2, Gravity.CENTER))
+        val scroll = ScrollView(this).apply { addView(panel, FrameLayout.LayoutParams(-1,-2)); isFillViewport = false }
+        root.addView(scroll, FrameLayout.LayoutParams(min(resources.displayMetrics.widthPixels, dp(620)), -2, Gravity.CENTER))
         root.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
             if (right-left != oldRight-oldLeft || bottom-top != oldBottom-oldTop) fitVideo()
         }
@@ -210,7 +237,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (hasFocus && ::root.isInitialized) setSystemBars(true)
     }
     private fun hideKeyboard() {
-        ip.clearFocus(); code.clearFocus(); root.requestFocus()
+        ip.clearFocus(); code.clearFocus(); pin.clearFocus(); root.requestFocus()
         (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(root.windowToken, 0)
         if (Build.VERSION.SDK_INT >= 30) window.insetsController?.hide(WindowInsets.Type.ime())
     }
@@ -223,18 +250,48 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (params.width != w || params.height != h)
             surfaceView.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.CENTER)
     }
+    private fun scanPc() {
+        if (active != null || retryTask != null) return
+        scanButton.isEnabled = false; status.text = "같은 LAN의 DisplaySC PC를 검색 중…"
+        thread(name = "DisplaySC-discovery", isDaemon = true) {
+            val pcs = try { PcDiscovery.find() } catch (_: Exception) { emptyList() }
+            runOnUiThread {
+                if (isDestroyed || !foreground) { if (!isDestroyed) scanButton.isEnabled = true; return@runOnUiThread }
+                scanButton.isEnabled = true
+                if (active != null || retryTask != null) return@runOnUiThread
+                if (pcs.isEmpty()) {
+                    status.text = "PC를 찾지 못했습니다. 서버와 UDP 47801 방화벽을 확인하거나 IP를 직접 입력하세요."
+                    return@runOnUiThread
+                }
+                val saved = PairingStore.load(prefs)
+                val labels = pcs.map { "${it.name} · ${it.address}" + if (it.fingerprint == saved?.fingerprint) " (등록됨)" else "" }.toTypedArray()
+                android.app.AlertDialog.Builder(this).setTitle("연결할 PC 선택").setItems(labels) { _, index ->
+                    val pc = pcs[index]; ip.setText(pc.address); code.setText("")
+                    pin.setText(if (pc.fingerprint == saved?.fingerprint) saved?.fingerprint?.take(16) ?: "" else "")
+                    status.text = if (pc.fingerprint == saved?.fingerprint) "등록된 PC입니다. 연결을 누르세요." else "PC 화면의 연결 코드와 인증 지문을 입력하세요."
+                }.setNegativeButton("취소", null).show()
+            }
+        }
+    }
     private fun connect() {
         if (active != null || retryTask != null) return
         if (!surfaceReady || !surfaceView.holder.surface.isValid) { status.text = "화면 준비 중입니다. 잠시 후 다시 연결하세요."; return }
         val address = ip.text.toString().trim(); val token = code.text.toString().trim()
-        if (address.split('.').let { it.size != 4 || it.any { x -> x.toIntOrNull()?.let { n -> n !in 0..255 } ?: true } } || !Regex("[0-9]{6}").matches(token)) { status.text = "IPv4 주소와 6자리 코드를 입력하세요."; return }
+        val fingerprint = pin.text.toString().trim().uppercase(java.util.Locale.ROOT).replace(" ", "").replace("-", "")
+        val saved = PairingStore.load(prefs)
+        val paired = if (token.isEmpty() && saved != null && fingerprint == saved.fingerprint.take(16)) saved else null
+        if (address.split('.').let { it.size != 4 || it.any { x -> x.toIntOrNull()?.let { n -> n !in 0..255 } ?: true } } ||
+            !fingerprint.matches(Regex("[A-F0-9]{16}")) || (paired == null && !Regex("[0-9]{6}").matches(token))) {
+            status.text = "IPv4 주소, PC 인증 지문 16자리, 첫 연결 코드 6자리를 입력하세요."; return
+        }
+        val auth = AuthConfig(token, fingerprint, rememberPc.isChecked, paired)
         val lowLatency = lowLatencyOutput.isChecked
         val retry = autoReconnect.isChecked
         prefs.edit().putString("pc_ip", address).putBoolean("low_latency_output", lowLatency).putBoolean("auto_reconnect", retry).apply()
         retryCount = 0
-        startSession(address, token, lowLatency, retry)
+        startSession(address, auth, lowLatency, retry)
     }
-    private fun startSession(address: String, token: String, lowLatency: Boolean, retry: Boolean) {
+    private fun startSession(address: String, auth: AuthConfig, lowLatency: Boolean, retry: Boolean) {
         val session = Session(); active = session
         hideKeyboard()
         videoCover.visibility = View.VISIBLE
@@ -242,7 +299,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         panel.visibility = View.GONE; stats.visibility = View.VISIBLE; stats.text = "연결 중…"; disconnect.visibility = View.VISIBLE
         statsToggle.visibility = View.VISIBLE
         setSystemBars(true)
-        thread(name = "DisplaySC-decoder") { stream(session, address, token, lowLatency, retry) }
+        thread(name = "DisplaySC-decoder") { stream(session, address, auth, lowLatency, retry) }
     }
     private fun stop(message: String) {
         retryTask?.let {
@@ -259,9 +316,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             // Optional v2 control byte. Send off the UI thread; bound cleanup even on a broken link.
             thread(name = "DisplaySC-stop", isDaemon = true) {
                 try {
-                    val output = session.socket.getOutputStream()
+                    val output = session.tls?.outputStream ?: throw java.io.IOException("TLS 종료됨")
                     output.write('D'.code); output.flush()
-                    session.socket.shutdownOutput()
                     Thread.sleep(100)
                 } catch (_: Exception) {} finally { session.close() }
             }
@@ -269,7 +325,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         } else session.close()
         // Wait for worker finalization before allowing another decoder on the same Surface.
     }
-    private fun scheduleRetry(address: String, token: String, lowLatency: Boolean, retry: Boolean, message: String) {
+    private fun scheduleRetry(address: String, auth: AuthConfig, lowLatency: Boolean, retry: Boolean, message: String) {
         val attempt = ++retryCount
         android.util.Log.i("DisplaySC", "자동 재연결 $attempt/$maxRetries: $message")
         val delay = 2000L * (1L shl (attempt - 1))
@@ -283,7 +339,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             if (!foreground || isDestroyed || !surfaceReady || !surfaceView.holder.surface.isValid) {
                 retryCount = 0
                 if (!isDestroyed) restore("화면 준비가 되지 않아 재연결을 종료했습니다.")
-            } else startSession(address, token, lowLatency, retry)
+            } else startSession(address, auth, lowLatency, retry)
         }
         retryTask = task
         root.postDelayed(task, delay)
@@ -319,7 +375,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         videoWidth = width; videoHeight = height
         fitVideo()
     }
-    private fun stream(s: Session, address: String, token: String, lowLatency: Boolean, retry: Boolean) {
+    private fun stream(s: Session, address: String, auth: AuthConfig, lowLatency: Boolean, retry: Boolean) {
         var codec: MediaCodec? = null
         var failure = "연결이 종료되었습니다."
         var stage = "PC 접속"
@@ -336,10 +392,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             s.socket.connect(InetSocketAddress(address, 47800), 5000)
             stage = "인증 및 가상 모니터 준비"
             runOnUiThread { if (active === s && !s.stopped && s.stopReason == null) stats.text = "PC 접속 완료 · 가상 모니터 준비 중…" }
-            s.socket.soTimeout = 45000 // allow Windows to activate and configure virtual monitor
-            s.socket.getOutputStream().write(token.toByteArray(Charsets.US_ASCII))
-            s.authSent = true;
-            val input = DataInputStream(s.socket.getInputStream())
+            s.socket.soTimeout = 8000
+            val (tls, actualPin) = SecureConnection.open(s.socket, address, auth)
+            s.tls = tls
+            SecureConnection.authenticate(tls, actualPin, auth)?.let { paired ->
+                auth.paired = paired
+                try { PairingStore.save(prefs, paired) } catch (_: Exception) {
+                    android.util.Log.w("DisplaySC", "신뢰 PC 저장 실패; 현재 세션만 사용")
+                }
+                runOnUiThread { if (active === s && !isDestroyed) code.setText("") }
+            }
+            s.authSent = true
+            tls.soTimeout = 45000
+            val input = DataInputStream(tls.inputStream)
             val header = ByteArray(24); input.readFully(header)
             val h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
             require(String(header, 0, 4, Charsets.US_ASCII) == "TDSP") { "잘못된 서버" }
@@ -347,7 +412,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             val width = h.int; val height = h.int; val fps = h.int; val bitrate = h.int
             require(width in 2..3840 && height in 2..2160 && width % 2 == 0 && height % 2 == 0 && fps in 1..144 && bitrate in 1_000_000..200_000_000)
             authenticated = true
-            s.socket.soTimeout = 0
+            tls.soTimeout = 0
             stage = "첫 영상 수신"
             runOnUiThread { if (active === s && !s.stopped && s.stopReason == null) setMode(width, height, fps) }
             reader = thread(name = "DisplaySC-network") {
@@ -534,7 +599,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                         // Initial wrong pairing codes/addresses do not enter an automatic retry loop.
                         if (manual == null && retry && (authenticated || retryCount > 0) &&
                             foreground && surfaceReady && retryCount < maxRetries) {
-                            scheduleRetry(address, token, lowLatency, retry, failure)
+                            scheduleRetry(address, auth, lowLatency, retry, failure)
                         } else {
                             val exhausted = retryCount >= maxRetries
                             retryCount = 0

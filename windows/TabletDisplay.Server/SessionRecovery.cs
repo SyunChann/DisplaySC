@@ -78,7 +78,7 @@ internal sealed class RecoveringCapture : IDisposable
 internal static partial class Program
 {
     private const int NetworkWriteTimeoutSeconds = 12;
-    private static async Task WritePacketAsync(NetworkStream stream, ReadOnlyMemory<byte> header,
+    private static async Task WritePacketAsync(Stream stream, ReadOnlyMemory<byte> header,
         ReadOnlyMemory<byte> payload, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);

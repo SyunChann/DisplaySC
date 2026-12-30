@@ -27,15 +27,17 @@ internal sealed class PeerMonitor
 
     public PeerMonitor(TcpClient client, CancellationTokenSource session)
     {
-        Completion = WatchAsync(client, session);
+        Completion = WatchAsync(client.GetStream(), session);
     }
 
-    private async Task WatchAsync(TcpClient client, CancellationTokenSource session)
+    public PeerMonitor(Stream stream, CancellationTokenSource session) { Completion = WatchAsync(stream, session); }
+
+    private async Task WatchAsync(Stream stream, CancellationTokenSource session)
     {
         try
         {
             var data = new byte[1];
-            int count = await client.GetStream().ReadAsync(data, session.Token);
+            int count = await stream.ReadAsync(data, session.Token);
             if (session.IsCancellationRequested) return;
             Volatile.Write(ref _reason, count == 0 ? 1 : data[0] == (byte)'D' ? 2 : 3);
         }

@@ -108,6 +108,7 @@
                                 <ComboBox x:Name="IpBox"/>
                             </StackPanel>
                         </Grid>
+                        <Button x:Name="RevokeButton" Content="신뢰 태블릿 등록 해제" Click="RevokeClick" HorizontalAlignment="Left" Margin="0,8,0,0" FontSize="11"/>
                         <TextBlock x:Name="ConnectInfo" FontSize="11" Foreground="{DynamicResource Muted}" TextWrapping="Wrap" Margin="0,6,0,10"/>
                         <Grid>
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
