@@ -20,6 +20,8 @@ internal sealed class AutoVirtualDisplay
         if ($matches.Count -ne 1) { throw "Expected exactly one installed MTT VDD device; found $($matches.Count)." }
         $dev = $matches[0]
         """;
+    private readonly bool _preserveWindows;
+    public AutoVirtualDisplay(bool preserveWindows) { _preserveWindows = preserveWindows; }
     private string? _deviceId;
     private const uint DnHasProblem = 0x00000400;
     private const uint CmProbDisabled = 22;
@@ -166,8 +168,26 @@ internal sealed class AutoVirtualDisplay
 
     public async Task DisableAsync(bool cleanup = false)
     {
-        var elapsed = Stopwatch.StartNew();
         CheckSafeTopology(cleanup);
+        // Startup cleanup only takes a snapshot when a VDD is actually present.
+        // Do not let a diagnostic/optional feature interfere with device cleanup.
+        WindowPlacementSnapshot? snapshot = null;
+        if (_preserveWindows)
+        {
+            try
+            {
+                if (DisplayTopology.GetActive().Any(t => t.IsKnownVdd))
+                    snapshot = WindowPlacementSnapshot.TryCapture("가상 화면 제거");
+            }
+            catch (Exception ex) { ServerLog.Warn("창 위치 보존 준비 실패: " + ex.Message); }
+        }
+        try { await DisableCoreAsync(); }
+        finally { if (snapshot != null) await snapshot.RestoreAsync("가상 화면 제거"); }
+    }
+
+    private async Task DisableCoreAsync()
+    {
+        var elapsed = Stopwatch.StartNew();
         await CommandAsync("disable");
         for (int i = 0; i < 100; i++)
         {
@@ -184,6 +204,13 @@ internal sealed class AutoVirtualDisplay
     public async Task<DisplayTopology.Target> EnableAsync(int width, int height, int hz, CancellationToken ct)
     {
         CheckSafeTopology();
+        var snapshot = _preserveWindows ? WindowPlacementSnapshot.TryCapture("가상 화면 연결") : null;
+        try { return await EnableCoreAsync(width, height, hz, ct); }
+        finally { if (snapshot != null) await snapshot.RestoreAsync("가상 화면 연결"); }
+    }
+
+    private async Task<DisplayTopology.Target> EnableCoreAsync(int width, int height, int hz, CancellationToken ct)
+    {
         ServerLog.Info("태블릿 인증 완료. 가상 모니터 활성화 중...");
         await CommandAsync("enable");
         bool triedAttach = false;

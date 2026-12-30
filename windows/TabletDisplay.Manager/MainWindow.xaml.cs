@@ -53,7 +53,7 @@ public partial class MainWindow : Window
             settingsReady = true;
             foreach (var box in new[] { AutoModeBox, DisplayBox, ModeBox, BitrateBox, ConversionBox, TransportBox, IpBox })
                 box.SelectionChanged += (_, _) => QueueSettingsSave();
-            foreach (var box in new[] { AutoDisplayBox, LowLatencyBox, KeepAwakeBox })
+            foreach (var box in new[] { AutoDisplayBox, LowLatencyBox, KeepAwakeBox, PreserveWindowsBox })
             {
                 box.Checked += (_, _) => QueueSettingsSave();
                 box.Unchecked += (_, _) => QueueSettingsSave();
@@ -161,6 +161,7 @@ public partial class MainWindow : Window
         if (conversion != null) ConversionBox.SelectedItem = conversion;
         LowLatencyBox.IsChecked = value.LowLatency;
         KeepAwakeBox.IsChecked = value.KeepAwake;
+        PreserveWindowsBox.IsChecked = value.PreserveWindows;
     }
     private void SaveSettings()
     {
@@ -183,6 +184,7 @@ public partial class MainWindow : Window
                 Conversion = (ConversionBox.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "auto",
                 LowLatency = LowLatencyBox.IsChecked == true,
                 KeepAwake = KeepAwakeBox.IsChecked == true,
+                PreserveWindows = PreserveWindowsBox.IsChecked == true,
             };
             ConnectionSettingsStore.Save(value); previousSettings = value;
         }
@@ -337,6 +339,7 @@ public partial class MainWindow : Window
             psi.ArgumentList.Add((ConversionBox.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "auto");
             if (LowLatencyBox.IsChecked != true) psi.ArgumentList.Add("--serial");
             if (KeepAwakeBox.IsChecked == true) psi.ArgumentList.Add("--keep-awake");
+            if (PreserveWindowsBox.IsChecked != true) psi.ArgumentList.Add("--no-preserve-windows");
             psi.Environment["DISPLAYSC_TOKEN"] = token;
             var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
             server = process;

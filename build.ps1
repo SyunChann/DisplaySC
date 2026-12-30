@@ -8,6 +8,8 @@ if ($LASTEXITCODE -ne 0) { throw "Server build failed" }
 if ($TestGpu -or $env:GITHUB_ACTIONS -eq 'true') {
     & .\dist\pc\server\TabletDisplay.Server.exe --test-gpu
     if ($LASTEXITCODE -ne 0) { throw "GPU shader correctness test failed" }
+    & .\dist\pc\server\TabletDisplay.Server.exe --test-window-layout
+    if ($LASTEXITCODE -ne 0) { throw "Window layout coordinate test failed" }
 }
 if ($Android) {
     Push-Location android

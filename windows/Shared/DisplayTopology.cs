@@ -11,6 +11,7 @@ public static class DisplayTopology
 {
     public sealed record Target(string Source, string Name, int Technology, int TargetCount, uint RefreshNumerator, uint RefreshDenominator)
     {
+        public string DevicePath { get; init; } = "";
         public bool IsIndirect => Technology is 16 or 17;
         // Some IddCx drivers advertise a conventional connector type (e.g. HDMI).
         // Permit only the observed, exact VDD monitor identity as a compatibility fallback.
@@ -67,9 +68,11 @@ public static class DisplayTopology
                     var src = new SourceName { Header = new Header { Type = 1, Size = (uint)Marshal.SizeOf<SourceName>(), Adapter = p.Source.Adapter, Id = p.Source.Id } };
                     if (GetSource(ref src) != 0 || string.IsNullOrWhiteSpace(src.Name)) continue;
                     var dst = new TargetName { Header = new Header { Type = 2, Size = (uint)Marshal.SizeOf<TargetName>(), Adapter = p.Target.Adapter, Id = p.Target.Id } };
-                    var name = GetTarget(ref dst) == 0 ? dst.Friendly : "";
+                    bool foundTarget = GetTarget(ref dst) == 0;
+                    var name = foundTarget ? dst.Friendly : "";
                     int count = list.Count(q => q.Source.Id == p.Source.Id && q.Source.Adapter.Low == p.Source.Adapter.Low && q.Source.Adapter.High == p.Source.Adapter.High);
-                    result.Add(new Target(src.Name, string.IsNullOrWhiteSpace(name) ? "디스플레이" : name, p.Target.Technology, count, p.Target.Refresh.Numerator, p.Target.Refresh.Denominator));
+                    result.Add(new Target(src.Name, string.IsNullOrWhiteSpace(name) ? "디스플레이" : name, p.Target.Technology, count, p.Target.Refresh.Numerator, p.Target.Refresh.Denominator)
+                    { DevicePath = foundTarget ? dst.Path ?? "" : "" });
                 }
                 return result;
             }

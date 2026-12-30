@@ -19,6 +19,7 @@ internal sealed record ConnectionSettings
     public int Bitrate { get; init; } = 40;
     public bool LowLatency { get; init; } = true;
     public bool KeepAwake { get; init; } = true;
+    public bool PreserveWindows { get; init; } = true;
     public string Conversion { get; init; } = "auto";
 }
 
