@@ -2,7 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="DisplaySC" Icon="Assets/DisplaySC.ico" Width="500" Height="660" MinWidth="450" MinHeight="450"
-        WindowStartupLocation="CenterScreen" Background="#EDF3F6" Foreground="{StaticResource Ink}"
+        WindowStartupLocation="CenterScreen" Background="{DynamicResource WindowBg}" Foreground="{DynamicResource Ink}"
         FontFamily="Segoe UI, Malgun Gothic" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
     <DockPanel>
         <Border DockPanel.Dock="Top" Background="#102638" Padding="18,14">
@@ -12,7 +12,7 @@
                     <Image Source="Assets/DisplaySC.png" Width="43" Height="43" Margin="0,0,10,0"/>
                     <StackPanel VerticalAlignment="Center">
                         <TextBlock Text="DisplaySC" FontSize="23" FontWeight="Bold" Foreground="#F4F8FC"/>
-                        <TextBlock Text="태블릿을 나만의 확장 모니터로" FontSize="11" Foreground="#A5BCCB"/>
+                        <TextBlock x:Name="VersionText" Text="DisplaySC" FontSize="11" Foreground="#A5BCCB"/>
                     </StackPanel>
                 </StackPanel>
                 <Border Grid.Column="1" Background="#213E50" CornerRadius="12" Padding="10,6" VerticalAlignment="Center">
@@ -26,15 +26,40 @@
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <StackPanel Margin="14,12,14,6">
                 <Border Style="{StaticResource Card}">
+                    <Expander Header="프로필 및 앱 설정" Foreground="{DynamicResource Ink}">
+                        <StackPanel Margin="0,9,0,0">
+                            <StackPanel x:Name="ProfilePanel">
+                                <TextBlock Text="연결 프로필" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox x:Name="ProfileBox"/>
+                                <TextBlock Text="저장할 프로필 이름" Style="{StaticResource FieldLabel}" Margin="0,6,0,0"/>
+                                <TextBox x:Name="ProfileName" MaxLength="40" Margin="0,6,0,0" Padding="7,5" Background="{DynamicResource FieldBg}" Foreground="{DynamicResource Ink}" BorderBrush="{DynamicResource Line}" ToolTip="새 프로필 이름"/>
+                                <WrapPanel Margin="0,6,0,6">
+                                    <Button Content="불러오기" Click="ProfileLoadClick" Margin="0,0,5,4"/>
+                                    <Button Content="현재 설정 저장" Click="ProfileSaveClick" Margin="0,0,5,4"/>
+                                    <Button Content="삭제" Click="ProfileDeleteClick" Margin="0,0,0,4"/>
+                                </WrapPanel>
+                            </StackPanel>
+                            <CheckBox x:Name="DarkModeBox" Content="다크 모드" Foreground="{DynamicResource Ink}" Margin="0,3,0,7" Checked="ThemeChanged" Unchecked="ThemeChanged"/>
+                            <CheckBox x:Name="StartupBox" Content="Windows 로그인 시 트레이로 실행" Foreground="{DynamicResource Ink}" Margin="0,0,0,7" Click="StartupClick"/>
+                            <TextBlock Text="자동 연결하지 않습니다. 기본 설치 경로에서만 지원합니다." Foreground="{DynamicResource Muted}" FontSize="11" TextWrapping="Wrap"/>
+                            <WrapPanel Margin="0,7,0,0">
+                                <Button x:Name="UpdateButton" Content="업데이트 확인" Click="UpdateClick" Margin="0,0,6,4"/>
+                                <Button Content="다운로드 페이지" Click="ReleaseClick" Margin="0,0,0,4"/>
+                            </WrapPanel>
+                            <TextBlock x:Name="UpdateText" FontSize="11" Foreground="{DynamicResource Muted}" TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Expander>
+                </Border>
+                <Border Style="{StaticResource Card}">
                     <StackPanel x:Name="SettingsPanel">
                         <TextBlock Text="디스플레이 설정" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,9"/>
                         <CheckBox x:Name="AutoDisplayBox" IsChecked="True" Content="가상 모니터 자동 생성 및 제거" FontWeight="SemiBold"
                                   Checked="AutoModeChanged" Unchecked="AutoModeChanged"/>
-                        <TextBlock x:Name="AutoHint" Foreground="{StaticResource Muted}" FontSize="11"
+                        <TextBlock x:Name="AutoHint" Foreground="{DynamicResource Muted}" FontSize="11"
                                    Text="MTT VDD 설치 및 관리자 권한 필요" TextWrapping="Wrap" Margin="0,3,0,0"/>
                         <StackPanel x:Name="ManualPanel" Margin="0,8,0,0" Visibility="Collapsed">
                             <ComboBox x:Name="DisplayBox" SelectionChanged="DisplayChanged"/>
-                            <TextBlock x:Name="DisplayStatus" TextWrapping="Wrap" Foreground="{StaticResource Muted}" FontSize="11" Margin="0,3,0,0"/>
+                            <TextBlock x:Name="DisplayStatus" TextWrapping="Wrap" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,3,0,0"/>
                         </StackPanel>
                         <Grid Margin="0,12,0,0">
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="112"/></Grid.ColumnDefinitions>
@@ -49,7 +74,7 @@
                             </StackPanel>
                         </Grid>
                         <Button x:Name="ApplyButton" Content="가상 화면에 적용" HorizontalAlignment="Left" Click="ApplyClick" Margin="0,8,0,0" Visibility="Collapsed"/>
-                        <Expander Header="고급 설정" Foreground="{StaticResource Muted}" FontSize="12" Margin="0,11,0,0">
+                        <Expander Header="고급 설정" Foreground="{DynamicResource Muted}" FontSize="12" Margin="0,11,0,0">
                             <StackPanel Margin="0,8,0,0">
                                 <TextBlock Text="색상 변환 방식" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox x:Name="ConversionBox" SelectedIndex="0" Margin="0,0,0,3">
@@ -57,12 +82,13 @@
                                     <ComboBoxItem Content="GPU (실험)" Tag="gpu"/>
                                     <ComboBoxItem Content="CPU (기존 안정 모드)" Tag="cpu"/>
                                 </ComboBox>
-                                <TextBlock Text="GPU 모드는 NV12 변환만 GPU로 수행합니다." FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,0,0,8"/>
-                                <CheckBox x:Name="LowLatencyBox" IsChecked="True" Content="저지연 파이프라인 (실험)" Foreground="{StaticResource Ink}"/>
-                                <TextBlock Text="문제가 생기면 체크 해제 후 다시 연결하세요." Foreground="{StaticResource Muted}" TextWrapping="Wrap" FontSize="11" Margin="0,4,0,8"/>
-                                <CheckBox x:Name="KeepAwakeBox" IsChecked="True" Content="연결 중 PC 절전 및 화면 꺼짐 방지" Foreground="{StaticResource Ink}" Margin="0,0,0,8"/>
-                                <CheckBox x:Name="PreserveWindowsBox" IsChecked="True" Content="기존 모니터 창 위치 유지 (자동 모드)" Foreground="{StaticResource Ink}" Margin="0,0,0,8"/>
-                                <CheckBox x:Name="ReconnectGraceBox" IsChecked="True" Content="연결 끊김 시 가상 모니터 15초 유지 (자동 모드)" Foreground="{StaticResource Ink}" Margin="0,0,0,8"/>
+                                <TextBlock Text="GPU 모드는 NV12 변환만 GPU로 수행합니다." FontSize="11" TextWrapping="Wrap" Foreground="{DynamicResource Muted}" Margin="0,0,0,8"/>
+                                <CheckBox x:Name="LowLatencyBox" IsChecked="True" Content="저지연 파이프라인 (실험)" Foreground="{DynamicResource Ink}"/>
+                                <TextBlock Text="문제가 생기면 체크 해제 후 다시 연결하세요." Foreground="{DynamicResource Muted}" TextWrapping="Wrap" FontSize="11" Margin="0,4,0,8"/>
+                                <CheckBox x:Name="KeepAwakeBox" IsChecked="True" Content="연결 중 PC 절전 및 화면 꺼짐 방지" Foreground="{DynamicResource Ink}" Margin="0,0,0,8"/>
+                                <CheckBox x:Name="PreserveWindowsBox" IsChecked="True" Content="기존 모니터 창 위치 유지 (자동 모드)" Foreground="{DynamicResource Ink}" Margin="0,0,0,8"/>
+                                <CheckBox x:Name="ReconnectGraceBox" IsChecked="True" Content="연결 끊김 시 가상 모니터 15초 유지 (자동 모드)" Foreground="{DynamicResource Ink}" Margin="0,0,0,8"/>
+                                <CheckBox x:Name="RememberPlacementBox" IsChecked="True" Content="가상 모니터 배치 저장 (자동 모드)" Foreground="{DynamicResource Ink}" Margin="0,0,0,8"/>
                                 <WrapPanel><Button Content="새로고침" Click="RefreshClick" Margin="0,0,6,5"/><Button Content="Windows 화면 설정" Click="SettingsClick" Margin="0,0,6,5"/><Button Content="VDD 설치 안내" Click="DriverClick" Margin="0,0,0,5"/></WrapPanel>
                             </StackPanel>
                         </Expander>
@@ -82,16 +108,16 @@
                                 <ComboBox x:Name="IpBox"/>
                             </StackPanel>
                         </Grid>
-                        <TextBlock x:Name="ConnectInfo" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,6,0,10"/>
+                        <TextBlock x:Name="ConnectInfo" FontSize="11" Foreground="{DynamicResource Muted}" TextWrapping="Wrap" Margin="0,6,0,10"/>
                         <Grid>
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                             <Button x:Name="StartButton" Content="연결 시작" Click="StartClick" Style="{StaticResource PrimaryButton}" MinHeight="38"/>
                             <Button x:Name="StopButton" Grid.Column="2" Content="서버 종료" Click="StopClick" IsEnabled="False" MinHeight="38"/>
                         </Grid>
-                        <Border Background="#EAF7F3" CornerRadius="8" Padding="10,8" Margin="0,10,0,0">
+                        <Border Background="{DynamicResource PairBg}" CornerRadius="8" Padding="10,8" Margin="0,10,0,0">
                             <Grid>
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                                <TextBlock x:Name="PairInfo" Text="연결 시작 후 태블릿에 주소와 코드 입력" FontWeight="SemiBold" Foreground="#17685E" TextWrapping="Wrap" VerticalAlignment="Center" FontSize="12"/>
+                                <TextBlock x:Name="PairInfo" Text="연결 시작 후 태블릿에 주소와 코드 입력" FontWeight="SemiBold" Foreground="{DynamicResource PairInk}" TextWrapping="Wrap" VerticalAlignment="Center" FontSize="12"/>
                                 <Button x:Name="CopyButton" Content="복사" Grid.Column="1" Click="CopyClick" IsEnabled="False" Margin="8,0,0,0" MinHeight="26" Padding="8,3" FontSize="11"/>
                             </Grid>
                         </Border>
@@ -104,7 +130,7 @@
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                             <StackPanel>
                                 <TextBlock Text="전송 FPS" Style="{StaticResource FieldLabel}"/>
-                                <TextBlock x:Name="FpsText" Text="—" Foreground="{StaticResource Accent}" FontSize="22" FontWeight="SemiBold"/>
+                                <TextBlock x:Name="FpsText" Text="—" Foreground="{DynamicResource Accent}" FontSize="22" FontWeight="SemiBold"/>
                             </StackPanel>
                             <StackPanel Grid.Column="1">
                                 <TextBlock Text="Mbps" Style="{StaticResource FieldLabel}"/>
@@ -115,7 +141,7 @@
                                 <TextBlock x:Name="LatencyText" Text="—" FontSize="22" FontWeight="SemiBold" ToolTip="저지연 모드에서만 측정"/>
                             </StackPanel>
                         </Grid>
-                        <Expander x:Name="LogExpander" Header="실행 로그" FontSize="12" Foreground="{StaticResource Muted}" Margin="0,9,0,0">
+                        <Expander x:Name="LogExpander" Header="실행 로그" FontSize="12" Foreground="{DynamicResource Muted}" Margin="0,9,0,0">
                             <TextBox x:Name="LogBox" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Height="180" FontFamily="Consolas" FontSize="11"
                                      BorderThickness="0" Padding="8" Background="#102638" Foreground="#DDEBF3" Margin="0,8,0,0"/>
                         </Expander>

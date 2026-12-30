@@ -78,6 +78,23 @@ internal static class DisplayModes
         if (!EnumDisplaySettings(name, -1, ref d)) throw new InvalidOperationException("화면 위치 조회 실패");
         return d.X == 0 && d.Y == 0;
     }
+    internal sealed record DesktopRect(int X, int Y, int W, int H);
+    internal static DesktopRect? Bounds(string name)
+    {
+        var d = Empty();
+        return EnumDisplaySettings(name, -1, ref d) ? new(d.X, d.Y, d.Width, d.Height) : null;
+    }
+    // Only called after validating an independent MTT output and physical topology.
+    internal static bool TryPosition(string name, int x, int y)
+    {
+        var d = Empty();
+        if (!EnumDisplaySettings(name, -1, ref d) || (d.X == 0 && d.Y == 0)) return false;
+        if (d.X == x && d.Y == y) return true;
+        d.X = x; d.Y = y;
+        d.Fields = 0x20; // DM_POSITION only, not resolution or refresh
+        return ChangeDisplaySettingsEx(name, ref d, IntPtr.Zero, 2, IntPtr.Zero) == 0 &&
+               ChangeDisplaySettingsEx(name, ref d, IntPtr.Zero, 0, IntPtr.Zero) == 0;
+    }
     internal static Mode? Current(string name)
     {
         var d = Empty();

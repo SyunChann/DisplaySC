@@ -44,3 +44,6 @@ Name: "{group}\DisplaySC 제거"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\DisplaySC"; Filename: "{app}\TabletDisplay.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 [Run]
 Filename: "{app}\TabletDisplay.exe"; Description: "DisplaySC 실행"; Flags: postinstall nowait skipifsilent shellexec
+
+[UninstallRun]
+Filename: "{app}\TabletDisplay.exe"; Parameters: "--remove-startup"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveDisplaySCStartup"

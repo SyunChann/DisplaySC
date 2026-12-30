@@ -38,6 +38,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var ip: EditText
     private lateinit var code: EditText
     private lateinit var status: TextView
+    private lateinit var versionLabel: TextView
+    private lateinit var themeButton: Button
+    private lateinit var updateButton: Button
+    private var darkMode = true
+    private val appVersion by lazy { packageManager.getPackageInfo(packageName, 0).versionName ?: "0.0.0" }
     private lateinit var disconnect: TextView
     private lateinit var statsToggle: TextView
     private var statsExpanded = false
@@ -64,6 +69,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        darkMode = prefs.getBoolean("dark_mode", true)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK); isFocusableInTouchMode = true }
         surfaceView = SurfaceView(this)
@@ -101,7 +107,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         autoReconnect = CheckBox(this).apply { text = "연결 끊김 시 자동 재연결"; setTextColor(Color.WHITE); isChecked = prefs.getBoolean("auto_reconnect", true) }
         panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(16), dp(24), dp(16)); setBackgroundColor(Color.rgb(16,24,39))
-            addView(TextView(this@MainActivity).apply { text = "DisplaySC"; textSize = 30f; setTextColor(Color.WHITE) })
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                addView(TextView(this@MainActivity).apply { text = "DisplaySC"; textSize = 30f; setTextColor(Color.WHITE) }, LinearLayout.LayoutParams(0, -2, 1f))
+                themeButton = Button(this@MainActivity).apply { setOnClickListener { darkMode = !darkMode; prefs.edit().putBoolean("dark_mode", darkMode).apply(); applyTheme() } }
+                addView(themeButton)
+            })
+            versionLabel = TextView(this@MainActivity).apply { text = "v$appVersion"; textSize = 12f }
+            addView(versionLabel)
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                updateButton = Button(this@MainActivity).apply { text = "업데이트 확인"; setOnClickListener { checkUpdate() } }
+                addView(updateButton, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(Button(this@MainActivity).apply { text = "다운로드"; setOnClickListener { openRelease() } }, LinearLayout.LayoutParams(0, -2, 1f))
+            })
             addView(TextView(this@MainActivity).apply { text = "태블릿 전용 확장 모니터\nUSB: 127.0.0.1  /  Wi-Fi: PC에 표시된 주소"; setTextColor(Color.LTGRAY) })
             addView(ip); addView(code); addView(lowLatencyOutput); addView(autoReconnect)
             addView(Button(this@MainActivity).apply { text = "연결"; setOnClickListener { connect() } })
@@ -112,9 +131,58 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             if (right-left != oldRight-oldLeft || bottom-top != oldBottom-oldTop) fitVideo()
         }
         setContentView(root)
+        applyTheme()
         setSystemBars(true)
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         root.requestFocus()
+    }
+    private fun applyTheme() {
+        val bg = if (darkMode) Color.rgb(16,24,39) else Color.rgb(239,245,248)
+        val fg = if (darkMode) Color.WHITE else Color.rgb(21,47,66)
+        val muted = if (darkMode) Color.LTGRAY else Color.rgb(77,98,114)
+        val accent = if (darkMode) 0xFF62E6D0.toInt() else 0xFF087D70.toInt()
+        panel.setBackgroundColor(bg)
+        fun tint(view: View) {
+            if (view is TextView) view.setTextColor(fg)
+            if (view is EditText) {
+                view.setHintTextColor(muted)
+                view.backgroundTintList = android.content.res.ColorStateList.valueOf(accent)
+            }
+            if (view is CheckBox) view.buttonTintList = android.content.res.ColorStateList.valueOf(accent)
+            if (view is Button && view !is CheckBox) {
+                view.backgroundTintList = android.content.res.ColorStateList.valueOf(if (darkMode) 0xFF304A60.toInt() else 0xFFDCE8EF.toInt())
+            }
+            if (view is ViewGroup) for (i in 0 until view.childCount) tint(view.getChildAt(i))
+        }
+        tint(panel); versionLabel.setTextColor(muted); status.setTextColor(muted)
+        themeButton.text = if (darkMode) "라이트 모드" else "다크 모드"
+    }
+    private fun openRelease() {
+        try { startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/SyunChann/DisplaySC/releases/latest"))) }
+        catch (_: Exception) { status.text = "브라우저를 열 수 없습니다." }
+    }
+    private fun checkUpdate() {
+        updateButton.isEnabled = false
+        versionLabel.text = "v$appVersion · 확인 중…"
+        thread(name = "DisplaySC-update", isDaemon = true) {
+            val message = try {
+                val conn = java.net.URL("https://api.github.com/repos/SyunChann/DisplaySC/releases/latest").openConnection() as javax.net.ssl.HttpsURLConnection
+                try {
+                    conn.connectTimeout = 7000; conn.readTimeout = 7000
+                    conn.setRequestProperty("User-Agent", "DisplaySC/$appVersion")
+                    conn.setRequestProperty("Accept", "application/vnd.github+json")
+                    if (conn.responseCode != 200) throw java.io.IOException("HTTP ${conn.responseCode}")
+                    val tag = conn.inputStream.bufferedReader().use { org.json.JSONObject(it.readText()).getString("tag_name") }
+                    if (!Regex("v[0-9]+[.][0-9]+[.][0-9]+").matches(tag)) throw java.io.IOException("버전 형식 오류")
+                    val latest = tag.drop(1)
+                    val a = latest.split(".").map { it.toInt() }
+                    val b = appVersion.split(".").map { it.toInt() }
+                    val newer = (0..2).firstOrNull { a[it] != b[it] }?.let { a[it] > b[it] } ?: false
+                    if (newer) "v$appVersion · 새 버전 $tag 사용 가능" else "v$appVersion · 최신 버전"
+                } finally { conn.disconnect() }
+            } catch (_: Exception) { "v$appVersion · 확인 실패 (다운로드 페이지 확인)" }
+            runOnUiThread { if (!isDestroyed) { versionLabel.text = message; updateButton.isEnabled = true } }
+        }
     }
     override fun surfaceCreated(holder: SurfaceHolder) { surfaceReady = true }
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}

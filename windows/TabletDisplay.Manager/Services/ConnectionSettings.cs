@@ -22,6 +22,8 @@ internal sealed record ConnectionSettings
     public bool PreserveWindows { get; init; } = true;
     public bool ReconnectGrace { get; init; } = true;
     public string Conversion { get; init; } = "auto";
+    public bool RememberPlacement { get; init; } = true;
+    public bool DarkMode { get; init; } = false;
 }
 
 internal static class ConnectionSettingsStore
@@ -35,7 +37,16 @@ internal static class ConnectionSettingsStore
 
     internal static void Save(ConnectionSettings value)
     {
-        var path = FilePath;
+        SaveJson(FilePath, value);
+    }
+
+    internal static string ProfilesPath => Path.Combine(Path.GetDirectoryName(FilePath)!, "profiles.json");
+    internal static Dictionary<string, ConnectionSettings> LoadProfiles() => File.Exists(ProfilesPath)
+        ? JsonSerializer.Deserialize<Dictionary<string, ConnectionSettings>>(File.ReadAllText(ProfilesPath)) ?? new()
+        : new();
+    internal static void SaveProfiles(Dictionary<string, ConnectionSettings> profiles) => SaveJson(ProfilesPath, profiles);
+    private static void SaveJson<T>(string path, T value)
+    {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try

@@ -29,6 +29,7 @@ internal sealed class Options
     public bool KeepAwake = false;
     public bool PreserveWindows = true;
     public bool ReconnectGrace = true;
+    public bool RememberPlacement = true;
     public ConversionMode Conversion = ConversionMode.Auto;
     public bool Serial = Environment.GetEnvironmentVariable("DISPLAYSC_SERIAL") == "1";
 
@@ -52,6 +53,7 @@ internal sealed class Options
                 case "--auto-display": o.AutoDisplay = true; break;
                 case "--keep-awake": o.KeepAwake = true; break;
                 case "--no-preserve-windows": o.PreserveWindows = false; break;
+                case "--no-remember-placement": o.RememberPlacement = false; break;
                 case "--no-reconnect-grace": o.ReconnectGrace = false; break;
                 case "--conversion":
                     o.Conversion = Next().ToLowerInvariant() switch {
@@ -60,7 +62,7 @@ internal sealed class Options
                     }; break;
                 case "--serial": o.Serial = true; break;
                 case "--help":
-                    Console.WriteLine("사용법: TabletDisplay.Server [--list] [--source GDI이름 | --display N] [--bind IPv4] [--fps 1..144] [--port 47800] [--bitrate Mbps] [--width W --height H] [--serial] [--conversion auto|gpu|cpu] [--auto-display --width W --height H] [--keep-awake] [--no-preserve-windows] [--no-reconnect-grace]");
+                    Console.WriteLine("사용법: TabletDisplay.Server [--list] [--source GDI이름 | --display N] [--bind IPv4] [--fps 1..144] [--port 47800] [--bitrate Mbps] [--width W --height H] [--serial] [--conversion auto|gpu|cpu] [--auto-display --width W --height H] [--keep-awake] [--no-preserve-windows] [--no-reconnect-grace] [--no-remember-placement]");
                     Environment.Exit(0); break;
                 default: throw new ArgumentException($"알 수 없는 옵션: {args[i]} (--help 참고)");
             }
@@ -97,6 +99,7 @@ internal static partial class Program
         {
             if (args.Length == 1 && args[0] == "--test-gpu") { GpuNv12Converter.SelfTest(); return 0; }
             if (args.Length == 1 && args[0] == "--test-window-layout") { WindowPlacementSnapshot.SelfTest(); return 0; }
+            if (args.Length == 1 && args[0] == "--test-virtual-placement") { VirtualPlacement.SelfTest(); return 0; }
             if (args.Length == 1 && args[0] == "--test-reconnect") { await PeerMonitor.SelfTestAsync(); return 0; }
             return await RunAsync(args);
         }
@@ -131,7 +134,7 @@ internal static partial class Program
                 opt.Width % 2 != 0 || opt.Height % 2 != 0 || opt.Fps < 30 ||
                 opt.DisplayName != null || opt.DisplayIndex >= 0)
                 throw new ArgumentException("자동 모드는 해상도/주사율만 지정하세요.");
-            auto = new AutoVirtualDisplay(opt.PreserveWindows);
+            auto = new AutoVirtualDisplay(opt.PreserveWindows, opt.RememberPlacement);
             await auto.InitializeAsync();
         }
         else

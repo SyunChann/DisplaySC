@@ -26,6 +26,8 @@ public partial class MainWindow : Window
     private bool exitRequested;
     private bool settingsReady;
     private ConnectionSettings previousSettings = new();
+    private Dictionary<string, ConnectionSettings> profiles = new();
+    private bool startupReady;
     private readonly DispatcherTimer saveTimer = new() { Interval = TimeSpan.FromMilliseconds(300) };
     private Forms.NotifyIcon? tray;
     private Forms.ToolStripMenuItem? trayStop;
@@ -45,15 +47,19 @@ public partial class MainWindow : Window
         };
         AutoModeBox.SelectedIndex = 0;
         InitializeTray();
+        VersionText.Text = "v" + ReleaseInfo.Current + " · 태블릿 확장 모니터";
         StateChanged += (_, _) => { if (WindowState == WindowState.Minimized) HideToTray(); };
         saveTimer.Tick += (_, _) => { saveTimer.Stop(); SaveSettings(); };
         Loaded += (_, _) => {
             if (settingsReady) return;
             LoadSettings();
             settingsReady = true;
+            try { profiles = ConnectionSettingsStore.LoadProfiles(); RefreshProfiles(); } catch (Exception ex) { Log("프로필 읽기 실패: " + ex.Message); }
+            RefreshStartup();
+            if (Environment.GetCommandLineArgs().Contains("--tray") && tray != null) Dispatcher.BeginInvoke(new Action(HideToTray));
             foreach (var box in new[] { AutoModeBox, DisplayBox, ModeBox, BitrateBox, ConversionBox, TransportBox, IpBox })
                 box.SelectionChanged += (_, _) => QueueSettingsSave();
-            foreach (var box in new[] { AutoDisplayBox, LowLatencyBox, KeepAwakeBox, PreserveWindowsBox, ReconnectGraceBox })
+            foreach (var box in new[] { AutoDisplayBox, LowLatencyBox, KeepAwakeBox, PreserveWindowsBox, ReconnectGraceBox, RememberPlacementBox, DarkModeBox })
             {
                 box.Checked += (_, _) => QueueSettingsSave();
                 box.Unchecked += (_, _) => QueueSettingsSave();
@@ -129,7 +135,12 @@ public partial class MainWindow : Window
     {
         try { previousSettings = ConnectionSettingsStore.Load(); }
         catch (Exception ex) { Log("저장된 설정 읽기 실패, 기본값 사용: " + ex.Message); }
-        var value = previousSettings;
+        ApplySettings(previousSettings);
+        DarkModeBox.IsChecked = previousSettings.DarkMode;
+        ApplyTheme(previousSettings.DarkMode);
+    }
+    private void ApplySettings(ConnectionSettings value)
+    {
         AutoDisplayBox.IsChecked = value.Automatic;
         TransportBox.SelectedIndex = value.Usb ? 0 : 1;
         Refresh();
@@ -145,7 +156,9 @@ public partial class MainWindow : Window
                 var manual = new DisplayModes.Mode(value.ManualWidth, value.ManualHeight, value.ManualHz);
                 if (ModeBox.Items.Contains(manual)) ModeBox.SelectedItem = manual;
             }
+            else if (!value.Automatic) { DisplayBox.SelectedIndex = -1; Log("저장한 가상 화면을 찾을 수 없습니다. 다시 선택하세요."); }
         }
+        if (value.Ip == null && !Usb) IpBox.SelectedIndex = IpBox.Items.Count == 1 ? 0 : -1;
         if (value.Ip != null)
         {
             if (IpBox.Items.Contains(value.Ip)) IpBox.SelectedItem = value.Ip;
@@ -163,10 +176,11 @@ public partial class MainWindow : Window
         KeepAwakeBox.IsChecked = value.KeepAwake;
         PreserveWindowsBox.IsChecked = value.PreserveWindows;
         ReconnectGraceBox.IsChecked = value.ReconnectGrace;
+        RememberPlacementBox.IsChecked = value.RememberPlacement;
     }
-    private void SaveSettings()
+    private bool SaveSettings()
     {
-        if (!settingsReady) return;
+        if (!settingsReady) return false;
         try
         {
             var preset = AutoModeBox.SelectedItem as DisplayModes.Mode;
@@ -187,10 +201,90 @@ public partial class MainWindow : Window
                 KeepAwake = KeepAwakeBox.IsChecked == true,
                 PreserveWindows = PreserveWindowsBox.IsChecked == true,
                 ReconnectGrace = ReconnectGraceBox.IsChecked == true,
+                RememberPlacement = RememberPlacementBox.IsChecked == true,
+                DarkMode = DarkModeBox.IsChecked == true,
             };
-            ConnectionSettingsStore.Save(value); previousSettings = value;
+            ConnectionSettingsStore.Save(value); previousSettings = value; return true;
         }
-        catch (Exception ex) { Log("설정 저장 실패: " + ex.Message); }
+        catch (Exception ex) { Log("설정 저장 실패: " + ex.Message); return false; }
+    }
+    private void RefreshProfiles(string? selected = null)
+    {
+        ProfileBox.ItemsSource = profiles.Keys.OrderBy(x => x, StringComparer.CurrentCultureIgnoreCase).ToArray();
+        ProfileBox.SelectedItem = selected;
+        if (ProfileBox.SelectedIndex < 0 && ProfileBox.Items.Count > 0) ProfileBox.SelectedIndex = 0;
+    }
+    private void ProfileSaveClick(object sender, RoutedEventArgs e)
+    {
+        if (busy || server != null) return;
+        string name = ProfileName.Text.Trim();
+        if (name.Length == 0) { MessageBox.Show("프로필 이름을 입력하세요.", "DisplaySC"); return; }
+        if (profiles.ContainsKey(name) && MessageBox.Show("기존 프로필을 덮어쓸까요?", "DisplaySC", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
+        try
+        {
+            saveTimer.Stop(); if (!SaveSettings()) throw new IOException("현재 설정 저장 실패");
+            var next = new Dictionary<string, ConnectionSettings>(profiles) { [name] = previousSettings };
+            ConnectionSettingsStore.SaveProfiles(next); profiles = next; RefreshProfiles(name);
+        }
+        catch (Exception ex) { MessageBox.Show("프로필 저장 실패: " + ex.Message, "DisplaySC"); }
+    }
+    private void ProfileLoadClick(object sender, RoutedEventArgs e)
+    {
+        if (busy || server != null || ProfileBox.SelectedItem is not string name || !profiles.TryGetValue(name, out var profile)) return;
+        try { previousSettings = profile with { DarkMode = DarkModeBox.IsChecked == true }; ApplySettings(previousSettings); ProfileName.Text = name; saveTimer.Stop(); if (!SaveSettings()) throw new IOException("현재 설정 저장 실패"); }
+        catch (Exception ex) { MessageBox.Show("프로필 불러오기 실패: " + ex.Message, "DisplaySC"); }
+    }
+    private void ProfileDeleteClick(object sender, RoutedEventArgs e)
+    {
+        if (busy || server != null || ProfileBox.SelectedItem is not string name) return;
+        if (MessageBox.Show("선택한 프로필을 삭제할까요?", "DisplaySC", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
+        try { var next = new Dictionary<string, ConnectionSettings>(profiles); next.Remove(name); ConnectionSettingsStore.SaveProfiles(next); profiles = next; RefreshProfiles(); }
+        catch (Exception ex) { MessageBox.Show("프로필 삭제 실패: " + ex.Message, "DisplaySC"); }
+    }
+    private void ThemeChanged(object sender, RoutedEventArgs e)
+    {
+        if (DarkModeBox == null) return;
+        ApplyTheme(DarkModeBox.IsChecked == true);
+        QueueSettingsSave();
+    }
+    private static void ApplyTheme(bool dark)
+    {
+        string[] keys = { "Ink", "Muted", "Accent", "Line", "WindowBg", "CardBg", "ButtonBg", "FieldBg", "SelectedBg", "HoverBg", "PairBg", "PairInk" };
+        string[] light = { "#152F42","#5B7082","#087D70","#D9E4EA","#EDF3F6","#FFFFFF","#F1F6F8","#F8FAFC","#DDF5EF","#EAF2F5","#EAF7F3","#17685E" };
+        string[] night = { "#E4EDF4","#A6BACB","#087D70","#344B5A","#101D29","#192B39","#263D4C","#1F3444","#245D58","#304C60","#183C3C","#A4F3DB" };
+        for (int i = 0; i < keys.Length; i++)
+            Application.Current.Resources[keys[i]] = new SolidColorBrush((Color)ColorConverter.ConvertFromString((dark ? night : light)[i]));
+    }
+    private void RefreshStartup()
+    {
+        startupReady = false;
+        try { StartupBox.IsChecked = StartupTask.IsEnabled(); startupReady = true; }
+        catch (Exception ex) { StartupBox.IsEnabled = false; Log("자동 실행 상태 확인 실패: " + ex.Message); }
+    }
+    private void StartupClick(object sender, RoutedEventArgs e)
+    {
+        if (!startupReady) return;
+        try { StartupTask.Set(StartupBox.IsChecked == true); }
+        catch (Exception ex) { MessageBox.Show("자동 실행 설정 실패: " + ex.Message, "DisplaySC"); }
+        finally { RefreshStartup(); }
+    }
+    private async void UpdateClick(object sender, RoutedEventArgs e)
+    {
+        UpdateButton.IsEnabled = false; UpdateText.Text = "최신 릴리스 확인 중…";
+        try
+        {
+            var latest = await ReleaseInfo.LatestAsync();
+            UpdateText.Text = Version.Parse(latest) > Version.Parse(ReleaseInfo.Current)
+                ? $"새 버전 v{latest} 사용 가능 · 다운로드 페이지에서 설치하세요."
+                : $"최신 버전입니다 (v{ReleaseInfo.Current}).";
+        }
+        catch (Exception ex) { UpdateText.Text = "확인 실패: " + ex.Message + " · 다운로드 페이지에서 확인하세요."; }
+        finally { UpdateButton.IsEnabled = true; }
+    }
+    private void ReleaseClick(object sender, RoutedEventArgs e)
+    {
+        try { Open(ReleaseInfo.Releases); }
+        catch (Exception ex) { UpdateText.Text = ex.Message; }
     }
     private DisplayTopology.Target? Selected => DisplayBox.SelectedItem as DisplayTopology.Target;
     private bool Automatic => AutoDisplayBox.IsChecked == true;
@@ -228,6 +322,7 @@ public partial class MainWindow : Window
     {
         SettingsPanel.IsEnabled = !locked;
         ConnectionPanel.IsEnabled = !locked;
+        ProfilePanel.IsEnabled = !locked;
     }
     private void CopyClick(object sender, RoutedEventArgs e)
     {
@@ -345,6 +440,7 @@ public partial class MainWindow : Window
             if (KeepAwakeBox.IsChecked == true) psi.ArgumentList.Add("--keep-awake");
             if (PreserveWindowsBox.IsChecked != true) psi.ArgumentList.Add("--no-preserve-windows");
             if (ReconnectGraceBox.IsChecked != true) psi.ArgumentList.Add("--no-reconnect-grace");
+            if (RememberPlacementBox.IsChecked != true) psi.ArgumentList.Add("--no-remember-placement");
             psi.Environment["DISPLAYSC_TOKEN"] = token;
             var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
             server = process;

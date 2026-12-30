@@ -21,7 +21,9 @@ internal sealed class AutoVirtualDisplay
         $dev = $matches[0]
         """;
     private readonly bool _preserveWindows;
-    public AutoVirtualDisplay(bool preserveWindows) { _preserveWindows = preserveWindows; }
+    private readonly bool _rememberPlacement;
+    private bool _placementOwned;
+    public AutoVirtualDisplay(bool preserveWindows, bool rememberPlacement) { _preserveWindows = preserveWindows; _rememberPlacement = rememberPlacement; }
     private string? _deviceId;
     private const uint DnHasProblem = 0x00000400;
     private const uint CmProbDisabled = 22;
@@ -169,6 +171,8 @@ internal sealed class AutoVirtualDisplay
     public async Task DisableAsync(bool cleanup = false)
     {
         CheckSafeTopology(cleanup);
+        if (_rememberPlacement && _placementOwned) VirtualPlacement.Save();
+        _placementOwned = false;
         // Startup cleanup only takes a snapshot when a VDD is actually present.
         // Do not let a diagnostic/optional feature interfere with device cleanup.
         WindowPlacementSnapshot? snapshot = null;
@@ -245,6 +249,8 @@ internal sealed class AutoVirtualDisplay
                     var applied = DisplayTopology.GetActive().SingleOrDefault(x => x.IsKnownVdd && x.Independent);
                     if (applied != null && !DisplayModes.IsPrimary(applied.Source) && DisplayModes.Current(applied.Source) == mode)
                     {
+                        if (_rememberPlacement) VirtualPlacement.Restore(applied);
+                        _placementOwned = true;
                         ServerLog.Info($"가상 모니터 자동 활성화: {applied.Source} {mode}");
                         return applied;
                     }

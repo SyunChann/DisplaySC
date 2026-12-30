@@ -12,6 +12,8 @@ if ($TestGpu -or $env:GITHUB_ACTIONS -eq 'true') {
     if ($LASTEXITCODE -ne 0) { throw "Window layout coordinate test failed" }
     & .\dist\pc\server\TabletDisplay.Server.exe --test-reconnect
     if ($LASTEXITCODE -ne 0) { throw "Reconnect protocol test failed" }
+    & .\dist\pc\server\TabletDisplay.Server.exe --test-virtual-placement
+    if ($LASTEXITCODE -ne 0) { throw "Virtual placement test failed" }
 }
 if ($Android) {
     Push-Location android
