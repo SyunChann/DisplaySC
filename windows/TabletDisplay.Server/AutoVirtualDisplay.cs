@@ -201,6 +201,19 @@ internal sealed class AutoVirtualDisplay
         throw new InvalidOperationException("MTT 가상 화면이 아직 활성 상태입니다. 장치 관리자에서 확인하세요.");
     }
 
+    // Reuse only the exact previously authenticated VDD, still independent and
+    // unchanged in mode. No physical monitor/driver settings are modified.
+    public DisplayTopology.Target? ReuseActive(DisplayTopology.Target previous, int width, int height, int hz)
+    {
+        CheckSafeTopology();
+        var target = DisplayTopology.GetActive().SingleOrDefault(t => t.IsKnownVdd && t.Independent);
+        if (target == null || !target.Source.Equals(previous.Source, StringComparison.OrdinalIgnoreCase) ||
+            !target.DevicePath.Equals(previous.DevicePath, StringComparison.OrdinalIgnoreCase) ||
+            DisplayModes.IsPrimary(target.Source) || DisplayModes.Current(target.Source) != new DisplayModes.Mode(width, height, hz))
+            return null;
+        return target;
+    }
+
     public async Task<DisplayTopology.Target> EnableAsync(int width, int height, int hz, CancellationToken ct)
     {
         CheckSafeTopology();

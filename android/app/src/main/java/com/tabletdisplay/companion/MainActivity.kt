@@ -57,6 +57,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private class Session(val socket: Socket = Socket()) {
         @Volatile var stopped = false
         @Volatile var stopReason: String? = null
+        @Volatile var authSent = false
         fun close() { stopped = true; try { socket.close() } catch (_: Exception) {} }
     }
     private data class Packet(val data: ByteArray, val pts: Long, val key: Boolean, val receivedNs: Long)
@@ -182,14 +183,27 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         val session = active ?: return
         // Explicit stop must win even if the network worker already closed its socket.
+        if (session.stopReason != null) return
         session.stopReason = message
-        session.close()
         videoCover.visibility = View.VISIBLE
         stats.text = message
+        if (session.authSent && !session.stopped) {
+            // Optional v2 control byte. Send off the UI thread; bound cleanup even on a broken link.
+            thread(name = "DisplaySC-stop", isDaemon = true) {
+                try {
+                    val output = session.socket.getOutputStream()
+                    output.write('D'.code); output.flush()
+                    session.socket.shutdownOutput()
+                    Thread.sleep(100)
+                } catch (_: Exception) {} finally { session.close() }
+            }
+            Handler(android.os.Looper.getMainLooper()).postDelayed({ session.close() }, 500)
+        } else session.close()
         // Wait for worker finalization before allowing another decoder on the same Surface.
     }
     private fun scheduleRetry(address: String, token: String, lowLatency: Boolean, retry: Boolean, message: String) {
         val attempt = ++retryCount
+        android.util.Log.i("DisplaySC", "자동 재연결 $attempt/$maxRetries: $message")
         val delay = 2000L * (1L shl (attempt - 1))
         videoCover.visibility = View.VISIBLE
         hasVideo = false; statsExpanded = false
@@ -253,9 +267,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             s.socket.keepAlive = true
             s.socket.connect(InetSocketAddress(address, 47800), 5000)
             stage = "인증 및 가상 모니터 준비"
-            runOnUiThread { if (active === s && !s.stopped) stats.text = "PC 접속 완료 · 가상 모니터 준비 중…" }
+            runOnUiThread { if (active === s && !s.stopped && s.stopReason == null) stats.text = "PC 접속 완료 · 가상 모니터 준비 중…" }
             s.socket.soTimeout = 45000 // allow Windows to activate and configure virtual monitor
             s.socket.getOutputStream().write(token.toByteArray(Charsets.US_ASCII))
+            s.authSent = true;
             val input = DataInputStream(s.socket.getInputStream())
             val header = ByteArray(24); input.readFully(header)
             val h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
@@ -266,7 +281,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             authenticated = true
             s.socket.soTimeout = 0
             stage = "첫 영상 수신"
-            runOnUiThread { if (active === s && !s.stopped) setMode(width, height, fps) }
+            runOnUiThread { if (active === s && !s.stopped && s.stopReason == null) setMode(width, height, fps) }
             reader = thread(name = "DisplaySC-network") {
                 try {
                     val frameHeader = ByteArray(13)
@@ -320,7 +335,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             decoder.setOnFrameRenderedListener({ _, pts, nanoTime ->
                 surfaceFrames.incrementAndGet()
                 if (firstRender.compareAndSet(false, true)) runOnUiThread {
-                    if (active === s && !s.stopped) firstVideoShown()
+                    if (active === s && !s.stopped && s.stopReason == null) firstVideoShown()
                 }
                 val arrival = waitingForSurface.remove(pts)
                 if (arrival != null && nanoTime >= arrival) {
@@ -348,7 +363,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 // Some codecs batch or omit frame callbacks. Uncover after a successful first submission
                 // with a short grace period if no callback has arrived; never uncover an ended session.
                 if (presented == 1L) root.postDelayed({
-                    if (active === s && !s.stopped) firstVideoShown()
+                    if (active === s && !s.stopped && s.stopReason == null) firstVideoShown()
                 }, 250)
             }
             fun drain() {
@@ -406,7 +421,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     val outputDelay = if (outputSamples > 0) "%.1fms".format(outputNs/1e6/outputSamples) else "--"
                     val line = "%dx%d @%d 목표 | 수신 %.1f / 디코드 %.1f / 제출 %.1f FPS\nSurface 콜백 %.1f FPS | %.1f Mbps | 대기 최대 %d | 출력 교체 %d\n수신→입력 %s / 디코드 %s / Surface %s".format(width, height, fps, (r-lastReceived)/sec, (decoded-lastDecoded)/sec, (presented-lastPresented)/sec, (sr-lastSurface)/sec, (b-lastBytes)*8/sec/1e6, peakQueue, dropped-lastDropped, inputDelay, outputDelay, localSurface)
                     runOnUiThread {
-                        if (active === s && !s.stopped) {
+                        if (active === s && !s.stopped && s.stopReason == null) {
                             @Suppress("DEPRECATION")
                             val hz = windowManager.defaultDisplay.refreshRate
                             stats.text = line + "\n패널 %.1fHz | %s".format(hz, decoderName)
@@ -439,6 +454,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             try { codec?.release() } catch (_: Exception) {}
             renderThread?.quitSafely()
             try { renderThread?.join(500) } catch (_: Exception) {}
+            android.util.Log.i("DisplaySC", "세션 종료: ${s.stopReason ?: failure}")
             val stablePlayback = playbackStartedNs != 0L && System.nanoTime() - playbackStartedNs >= 30_000_000_000L
             runOnUiThread {
                 if (active === s) {
@@ -479,7 +495,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onDestroy() {
         foreground = false
         retryTask?.let { root.removeCallbacks(it) }; retryTask = null
-        active?.let { it.stopReason = "앱 종료"; it.close() }
+        active?.let { if (it.stopReason == null) { it.stopReason = "앱 종료"; it.close() } }
         super.onDestroy()
     }
     @Deprecated("Deprecated in Java") override fun onBackPressed() { if (active != null || retryTask != null) stop("연결 종료") else super.onBackPressed() }

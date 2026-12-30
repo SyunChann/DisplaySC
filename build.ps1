@@ -10,6 +10,8 @@ if ($TestGpu -or $env:GITHUB_ACTIONS -eq 'true') {
     if ($LASTEXITCODE -ne 0) { throw "GPU shader correctness test failed" }
     & .\dist\pc\server\TabletDisplay.Server.exe --test-window-layout
     if ($LASTEXITCODE -ne 0) { throw "Window layout coordinate test failed" }
+    & .\dist\pc\server\TabletDisplay.Server.exe --test-reconnect
+    if ($LASTEXITCODE -ne 0) { throw "Reconnect protocol test failed" }
 }
 if ($Android) {
     Push-Location android

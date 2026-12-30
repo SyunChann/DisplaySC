@@ -53,7 +53,7 @@ public partial class MainWindow : Window
             settingsReady = true;
             foreach (var box in new[] { AutoModeBox, DisplayBox, ModeBox, BitrateBox, ConversionBox, TransportBox, IpBox })
                 box.SelectionChanged += (_, _) => QueueSettingsSave();
-            foreach (var box in new[] { AutoDisplayBox, LowLatencyBox, KeepAwakeBox, PreserveWindowsBox })
+            foreach (var box in new[] { AutoDisplayBox, LowLatencyBox, KeepAwakeBox, PreserveWindowsBox, ReconnectGraceBox })
             {
                 box.Checked += (_, _) => QueueSettingsSave();
                 box.Unchecked += (_, _) => QueueSettingsSave();
@@ -162,6 +162,7 @@ public partial class MainWindow : Window
         LowLatencyBox.IsChecked = value.LowLatency;
         KeepAwakeBox.IsChecked = value.KeepAwake;
         PreserveWindowsBox.IsChecked = value.PreserveWindows;
+        ReconnectGraceBox.IsChecked = value.ReconnectGrace;
     }
     private void SaveSettings()
     {
@@ -185,6 +186,7 @@ public partial class MainWindow : Window
                 LowLatency = LowLatencyBox.IsChecked == true,
                 KeepAwake = KeepAwakeBox.IsChecked == true,
                 PreserveWindows = PreserveWindowsBox.IsChecked == true,
+                ReconnectGrace = ReconnectGraceBox.IsChecked == true,
             };
             ConnectionSettingsStore.Save(value); previousSettings = value;
         }
@@ -201,6 +203,8 @@ public partial class MainWindow : Window
             LogBox.AppendText(s + Environment.NewLine); LogBox.ScrollToEnd();
             if (source == null || !ReferenceEquals(source, server)) return;
             if (s.Contains("세션 시작:") || s.Contains("저지연 파이프라인:")) SetStatus("화면 준비", "#F7D58B");
+            else if (s.Contains("재연결 유예 중")) { SetStatus("재연결 대기", "#F7D58B"); ClearMetrics(); }
+            else if (s.Contains("기존 가상 모니터 재연결:")) SetStatus("재연결 중", "#F7D58B");
             else if (s.Contains("다음 연결 대기 중")) { SetStatus("연결 대기", "#F7D58B"); ClearMetrics(); }
             else if (s.Contains("치명적 오류") || s.Contains("세션 종료(오류)") || s.Contains("연결 코드 불일치")) LogExpander.IsExpanded = true;
             if (s.Contains("[실측"))
@@ -340,6 +344,7 @@ public partial class MainWindow : Window
             if (LowLatencyBox.IsChecked != true) psi.ArgumentList.Add("--serial");
             if (KeepAwakeBox.IsChecked == true) psi.ArgumentList.Add("--keep-awake");
             if (PreserveWindowsBox.IsChecked != true) psi.ArgumentList.Add("--no-preserve-windows");
+            if (ReconnectGraceBox.IsChecked != true) psi.ArgumentList.Add("--no-reconnect-grace");
             psi.Environment["DISPLAYSC_TOKEN"] = token;
             var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
             server = process;

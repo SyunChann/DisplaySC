@@ -141,7 +141,6 @@ internal static partial class Program
             while (!token.IsCancellationRequested)
             {
                 if (producer.IsCompleted) { await producer; break; }
-                if (client.Client.Poll(0, SelectMode.SelectRead) && client.Available == 0) break;
                 var newest = mailbox.Take();
                 if (newest != null)
                 {

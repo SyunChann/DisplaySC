@@ -20,6 +20,7 @@ internal sealed record ConnectionSettings
     public bool LowLatency { get; init; } = true;
     public bool KeepAwake { get; init; } = true;
     public bool PreserveWindows { get; init; } = true;
+    public bool ReconnectGrace { get; init; } = true;
     public string Conversion { get; init; } = "auto";
 }
 

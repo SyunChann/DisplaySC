@@ -28,6 +28,7 @@ internal sealed class Options
     public bool AutoDisplay = false;
     public bool KeepAwake = false;
     public bool PreserveWindows = true;
+    public bool ReconnectGrace = true;
     public ConversionMode Conversion = ConversionMode.Auto;
     public bool Serial = Environment.GetEnvironmentVariable("DISPLAYSC_SERIAL") == "1";
 
@@ -51,6 +52,7 @@ internal sealed class Options
                 case "--auto-display": o.AutoDisplay = true; break;
                 case "--keep-awake": o.KeepAwake = true; break;
                 case "--no-preserve-windows": o.PreserveWindows = false; break;
+                case "--no-reconnect-grace": o.ReconnectGrace = false; break;
                 case "--conversion":
                     o.Conversion = Next().ToLowerInvariant() switch {
                         "auto" => ConversionMode.Auto, "gpu" => ConversionMode.Gpu, "cpu" => ConversionMode.Cpu,
@@ -58,7 +60,7 @@ internal sealed class Options
                     }; break;
                 case "--serial": o.Serial = true; break;
                 case "--help":
-                    Console.WriteLine("사용법: TabletDisplay.Server [--list] [--source GDI이름 | --display N] [--bind IPv4] [--fps 1..144] [--port 47800] [--bitrate Mbps] [--width W --height H] [--serial] [--conversion auto|gpu|cpu] [--auto-display --width W --height H] [--keep-awake] [--no-preserve-windows]");
+                    Console.WriteLine("사용법: TabletDisplay.Server [--list] [--source GDI이름 | --display N] [--bind IPv4] [--fps 1..144] [--port 47800] [--bitrate Mbps] [--width W --height H] [--serial] [--conversion auto|gpu|cpu] [--auto-display --width W --height H] [--keep-awake] [--no-preserve-windows] [--no-reconnect-grace]");
                     Environment.Exit(0); break;
                 default: throw new ArgumentException($"알 수 없는 옵션: {args[i]} (--help 참고)");
             }
@@ -95,6 +97,7 @@ internal static partial class Program
         {
             if (args.Length == 1 && args[0] == "--test-gpu") { GpuNv12Converter.SelfTest(); return 0; }
             if (args.Length == 1 && args[0] == "--test-window-layout") { WindowPlacementSnapshot.SelfTest(); return 0; }
+            if (args.Length == 1 && args[0] == "--test-reconnect") { await PeerMonitor.SelfTestAsync(); return 0; }
             return await RunAsync(args);
         }
         catch (Exception ex)
@@ -184,87 +187,160 @@ internal static partial class Program
                 catch (ObjectDisposedException) { }
             });
 
-        while (!cts.IsCancellationRequested)
+        // Ownership survives only the bounded reconnect grace, never server shutdown.
+        bool heldVdd = false;
+        DisplayTopology.Target? heldTarget = null;
+        long graceUntil = 0;
+        SessionPowerRequest? powerRequest = null;
+        async Task ReleaseVddAsync()
         {
-            TcpClient client;
-            try { client = await listener.AcceptTcpClientAsync(cts.Token); }
-            catch (OperationCanceledException) { break; }
+            var release = heldVdd;
+            heldVdd = false; heldTarget = null; graceUntil = 0;
+            powerRequest?.Dispose(); powerRequest = null;
+            if (!release || auto == null) return;
+            try { await auto.DisableAsync(cleanup: true); }
             catch (Exception ex)
             {
-                ServerLog.Exception("연결 수락 실패, 계속 대기", ex);
-                await Task.Delay(500, cts.Token).ContinueWith(_ => { });
-                continue;
+                ServerLog.Exception("가상 모니터 정리 실패. 장치 관리자에서 MTT VDD 상태 확인", ex);
+                cts.Cancel();
             }
-            using var closeOnStop = cts.Token.Register(static state => ((TcpClient)state!).Dispose(), client);
-            bool activated = false;
-            List<DisplayInfo>? sessionDisplays = null;
-            SessionPowerRequest? powerRequest = null;
-            try
+        }
+        double RemainingGrace() => Math.Max(0, (graceUntil - Stopwatch.GetTimestamp()) / (double)Stopwatch.Frequency);
+        try
+        {
+            while (!cts.IsCancellationRequested)
             {
-                client.NoDelay = true;
-                ConfigureKeepAlive(client);
-                ServerLog.Info($"클라이언트 연결: {client.Client.RemoteEndPoint}");
-                using (var authTimeout = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
+                if (heldVdd && RemainingGrace() <= 0)
                 {
-                    authTimeout.CancelAfter(TimeSpan.FromSeconds(5));
-                    var auth = new byte[6];
-                    await client.GetStream().ReadExactlyAsync(auth, authTimeout.Token);
-                    if (!CryptographicOperations.FixedTimeEquals(auth, Encoding.ASCII.GetBytes(opt.Token)))
+                    ServerLog.Info("재연결 유예 종료: 가상 모니터 제거");
+                    await ReleaseVddAsync();
+                    ServerLog.Info("다음 연결 대기 중...");
+                }
+                if (cts.IsCancellationRequested) break;
+                TcpClient client;
+                using (var acceptTimeout = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
+                {
+                    if (heldVdd) acceptTimeout.CancelAfter(TimeSpan.FromSeconds(Math.Max(0.001, RemainingGrace())));
+                    try { client = await listener.AcceptTcpClientAsync(acceptTimeout.Token); }
+                    catch (OperationCanceledException)
                     {
-                        ServerLog.Warn("연결 코드 불일치");
-                        await Task.Delay(1000, cts.Token);
+                        if (cts.IsCancellationRequested) break;
+                        continue; // deadline is checked again at the top
+                    }
+                    catch (Exception ex)
+                    {
+                        ServerLog.Exception("연결 수락 실패, 계속 대기", ex);
+                        await Task.Delay(500, cts.Token).ContinueWith(_ => { });
                         continue;
                     }
                 }
-                if (opt.KeepAwake) powerRequest = SessionPowerRequest.TryCreate();
-                if (auto != null)
+                using var closeOnStop = cts.Token.Register(static state => ((TcpClient)state!).Dispose(), client);
+                List<DisplayInfo>? sessionDisplays = null;
+                using var session = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+                PeerMonitor? peer = null;
+                bool authenticated = false, streaming = false, transportFailure = false;
+                try
                 {
-                    activated = true; // cleanup even if enable or mode change fails
-                    var target = await auto.EnableAsync(opt.Width, opt.Height, opt.Fps, cts.Token);
-                    sessionDisplays = EnumerateDisplays();
-                    display = sessionDisplays.SingleOrDefault(d => !d.IsPrimary && d.Name.Equals(target.Source, StringComparison.OrdinalIgnoreCase))
-                        ?? throw new InvalidOperationException("자동 생성된 DXGI 화면을 찾을 수 없습니다.");
-                    outW = display.Width; outH = display.Height;
-                    if (outW != opt.Width || outH != opt.Height || target.RefreshHz + 0.5 < opt.Fps)
-                        throw new InvalidOperationException("자동 화면 해상도 또는 주사율이 요청과 다릅니다.");
-                }
-                if (display == null) throw new InvalidOperationException("대상 화면이 없습니다.");
-                // Re-check topology on every connection. Never silently stream a different desktop.
-                if (!DisplayTopology.GetActive().Any(t => t.Independent && t.Source.Equals(display.Name, StringComparison.OrdinalIgnoreCase)))
-                    throw new InvalidOperationException("가상 화면 연결이 변경되었습니다. 서버를 다시 시작하세요.");
-                if (opt.Serial) await StreamToClientAsync(client, display, outW, outH, opt, cts.Token);
-                else await StreamPipelinedAsync(client, display, outW, outH, opt, cts.Token);
-                ServerLog.Info("세션 정상 종료");
-            }
-            catch (Exception) when (cts.IsCancellationRequested) { break; }
-            catch (Exception ex)
-            {
-                // 세션 오류로 프로세스를 죽이지 않는다. 전체 스택을 로그에 남기고 다음 연결을 기다린다.
-                ServerLog.Exception("세션 종료(오류)", ex);
-            }
-            finally
-            {
-                client.Dispose();
-                powerRequest?.Dispose();
-                if (sessionDisplays != null)
-                {
-                    foreach (var d in sessionDisplays) d.Output.Dispose();
-                    foreach (var adapter in sessionDisplays.Select(d => d.Adapter).Distinct()) adapter.Dispose();
-                    display = null;
-                }
-                if (activated && auto != null)
-                {
-                    try { await auto.DisableAsync(cleanup: true); }
-                    catch (Exception ex)
+                    client.NoDelay = true;
+                    ConfigureKeepAlive(client);
+                    ServerLog.Info($"클라이언트 연결: {client.Client.RemoteEndPoint}");
+                    using (var authTimeout = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
                     {
-                        ServerLog.Exception("가상 모니터 정리 실패. 장치 관리자에서 MTT VDD 상태 확인", ex);
-                        cts.Cancel();
+                        double remaining = heldVdd ? Math.Min(5, RemainingGrace()) : 5;
+                        authTimeout.CancelAfter(TimeSpan.FromSeconds(Math.Max(0.001, remaining)));
+                        var auth = new byte[6];
+                        await client.GetStream().ReadExactlyAsync(auth, authTimeout.Token);
+                        if (!CryptographicOperations.FixedTimeEquals(auth, Encoding.ASCII.GetBytes(opt.Token)))
+                        {
+                            ServerLog.Warn("연결 코드 불일치");
+                            // Preserve the existing pairing rate limit without extending grace.
+                            await Task.Delay(TimeSpan.FromSeconds(heldVdd ? Math.Min(1, RemainingGrace()) : 1), cts.Token);
+                            continue;
+                        }
                     }
+                    authenticated = true;
+                    peer = new PeerMonitor(client, session);
+                    if (auto != null)
+                    {
+                        DisplayTopology.Target? target = heldVdd && heldTarget != null && RemainingGrace() > 0
+                            ? auto.ReuseActive(heldTarget, opt.Width, opt.Height, opt.Fps) : null;
+                        if (heldVdd && target == null) await ReleaseVddAsync();
+                        session.Token.ThrowIfCancellationRequested();
+                        if (opt.KeepAwake && powerRequest == null) powerRequest = SessionPowerRequest.TryCreate();
+                        if (target == null)
+                        {
+                            heldVdd = true; // cleanup even if activation/configuration fails
+                            target = await auto.EnableAsync(opt.Width, opt.Height, opt.Fps, session.Token);
+                        }
+                        else
+                        {
+                            ServerLog.Info($"기존 가상 모니터 재연결: {target.Source}, 유예 잔여 {RemainingGrace():F1}초");
+                        }
+                        heldTarget = target;
+                        sessionDisplays = EnumerateDisplays();
+                        display = sessionDisplays.SingleOrDefault(d => !d.IsPrimary && d.Name.Equals(target.Source, StringComparison.OrdinalIgnoreCase))
+                            ?? throw new InvalidOperationException("자동 생성된 DXGI 화면을 찾을 수 없습니다.");
+                        outW = display.Width; outH = display.Height;
+                        if (outW != opt.Width || outH != opt.Height || target.RefreshHz + 0.5 < opt.Fps)
+                            throw new InvalidOperationException("자동 화면 해상도 또는 주사율이 요청과 다릅니다.");
+                    }
+                    else if (opt.KeepAwake) powerRequest = SessionPowerRequest.TryCreate();
+                    if (display == null) throw new InvalidOperationException("대상 화면이 없습니다.");
+                    if (!DisplayTopology.GetActive().Any(t => t.Independent && t.Source.Equals(display.Name, StringComparison.OrdinalIgnoreCase)))
+                        throw new InvalidOperationException("가상 화면 연결이 변경되었습니다. 서버를 다시 시작하세요.");
+                    session.Token.ThrowIfCancellationRequested();
+                    streaming = true;
+                    if (opt.Serial) await StreamToClientAsync(client, display, outW, outH, opt, session.Token);
+                    else await StreamPipelinedAsync(client, display, outW, outH, opt, session.Token);
+                    transportFailure = peer.EndedUnexpectedly;
+                    ServerLog.Info("세션 종료: " + peer.Description);
                 }
+                catch (Exception) when (cts.IsCancellationRequested) { break; }
+                catch (Exception ex) when (peer?.Ended == true && (ex is OperationCanceledException or IOException or SocketException))
+                {
+                    transportFailure = peer.EndedUnexpectedly;
+                    ServerLog.Info("세션 종료: " + peer.Description);
+                }
+                catch (Exception ex)
+                {
+                    transportFailure = ex is TimeoutException or IOException or SocketException;
+                    ServerLog.Exception("세션 종료(오류)", ex);
+                }
+                finally
+                {
+                    session.Cancel();
+                    client.Dispose();
+                    if (peer != null) await peer.Completion;
+                    if (sessionDisplays != null)
+                    {
+                        foreach (var d in sessionDisplays) d.Output.Dispose();
+                        foreach (var adapter in sessionDisplays.Select(d => d.Adapter).Distinct()) adapter.Dispose();
+                        display = null;
+                    }
+                    if (heldVdd && authenticated)
+                    {
+                        if (ReconnectGracePolicy.ShouldHold(opt.ReconnectGrace, streaming, transportFailure,
+                            peer?.AllowsGrace == true, cts.IsCancellationRequested) && heldTarget != null)
+                        {
+                            graceUntil = Stopwatch.GetTimestamp() + ReconnectGracePolicy.Seconds * Stopwatch.Frequency;
+                            ServerLog.Info($"재연결 유예 중 ({ReconnectGracePolicy.Seconds}초): 가상 모니터 유지");
+                        }
+                        else await ReleaseVddAsync();
+                    }
+                    else if (!heldVdd)
+                    {
+                        powerRequest?.Dispose(); powerRequest = null;
+                    }
+                    // Unauthenticated traffic never renews the grace deadline.
+                }
+                if (!cts.IsCancellationRequested && !heldVdd) ServerLog.Info("다음 연결 대기 중...");
             }
-            if (!cts.IsCancellationRequested) ServerLog.Info("다음 연결 대기 중...");
         }
-        listener.Stop();
+        finally
+        {
+            listener.Stop();
+            await ReleaseVddAsync();
+        }
         return 0;
     }
 
@@ -352,7 +428,6 @@ internal static partial class Program
             bool got = capture.TryCaptureNv12(nv12, outW, outH, timeoutMs: 100);
             if (!got)
             {
-                if (client.Client.Poll(0, SelectMode.SelectRead) && client.Available == 0) break;
                 await SendPackets(encoder.PollOutput());
                 stats.MaybeReport(0);
                 continue;

@@ -77,22 +77,25 @@ internal sealed class RecoveringCapture : IDisposable
 
 internal static partial class Program
 {
-    private const int NetworkWriteTimeoutSeconds = 8;
+    private const int NetworkWriteTimeoutSeconds = 12;
     private static async Task WritePacketAsync(NetworkStream stream, ReadOnlyMemory<byte> header,
         ReadOnlyMemory<byte> payload, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(NetworkWriteTimeoutSeconds));
+        long started = Stopwatch.GetTimestamp();
         try
         {
             await stream.WriteAsync(header, timeout.Token);
             if (!payload.IsEmpty) await stream.WriteAsync(payload, timeout.Token);
+            double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            if (elapsed >= 1000) ServerLog.Warn($"TCP 전송 정체 후 재개: {elapsed:F0}ms (패킷 {header.Length + payload.Length}바이트)");
         }
         catch (OperationCanceledException ex) when (!ct.IsCancellationRequested && timeout.IsCancellationRequested)
         {
             // A partial TCP packet cannot be resent safely: end this connection so the next
             // session starts with a fresh header and keyframe.
-            throw new TimeoutException($"TCP 영상 전송 {NetworkWriteTimeoutSeconds}초 시간 초과 (네트워크 또는 수신/디코더 정체)", ex);
+            throw new TimeoutException($"TCP 영상 전송 {NetworkWriteTimeoutSeconds}초 시간 초과 (실측 {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0}ms, 네트워크 또는 수신/디코더 정체)", ex);
         }
     }
 
