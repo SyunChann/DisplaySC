@@ -218,15 +218,15 @@ internal sealed class AutoVirtualDisplay
         return target;
     }
 
-    public async Task<DisplayTopology.Target> EnableAsync(int width, int height, int hz, CancellationToken ct)
+    public async Task<DisplayTopology.Target> EnableAsync(int width, int height, int hz, CancellationToken ct, TabletCapabilities? caps = null)
     {
         CheckSafeTopology();
         var snapshot = _preserveWindows ? WindowPlacementSnapshot.TryCapture("가상 화면 연결") : null;
-        try { return await EnableCoreAsync(width, height, hz, ct); }
+        try { return await EnableCoreAsync(width, height, hz, ct, caps); }
         finally { if (snapshot != null) await snapshot.RestoreAsync("가상 화면 연결"); }
     }
 
-    private async Task<DisplayTopology.Target> EnableCoreAsync(int width, int height, int hz, CancellationToken ct)
+    private async Task<DisplayTopology.Target> EnableCoreAsync(int width, int height, int hz, CancellationToken ct, TabletCapabilities? caps)
     {
         ServerLog.Info("태블릿 인증 완료. 가상 모니터 활성화 중...");
         await CommandAsync("enable");
@@ -239,8 +239,12 @@ internal sealed class AutoVirtualDisplay
             if (matches.Length == 1 && matches[0].Independent && !DisplayModes.IsPrimary(matches[0].Source))
             {
                 var t = matches[0];
-                var mode = new DisplayModes.Mode(width, height, hz);
-                if (!DisplayModes.List(t.Source).Contains(mode))
+                var ceiling = new DisplayModes.Mode(width, height, hz);
+                var supported = DisplayModes.List(t.Source);
+                var mode = caps == null ? ceiling : TabletModePolicy.Choose(supported, ceiling, caps)
+                    ?? throw new InvalidOperationException("태블릿 화면과 선택한 상한에 맞는 VDD 모드가 없습니다. 수동 해상도 설정을 사용하세요.");
+                if (caps != null) ServerLog.Info($"태블릿 자동 해상도: 패널 {caps.Width}x{caps.Height} 최대 {caps.MaxHz}Hz / 상한 {ceiling} / 선택 {mode}");
+                if (!supported.Contains(mode))
                     throw new InvalidOperationException($"VDD가 {mode} 모드를 제공하지 않습니다. 지원 모드를 선택하세요.");
                 if (DisplayModes.Current(t.Source) != mode) DisplayModes.Apply(t.Source, mode);
                 for (int j = 0; j < 20; j++)

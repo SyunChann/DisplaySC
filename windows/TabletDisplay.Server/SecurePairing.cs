@@ -45,11 +45,13 @@ internal sealed class SecurePairing : IDisposable
         }
         catch { ssl.Dispose(); throw; }
     }
-    public async Task<bool> AuthenticateAsync(Stream stream, string code, CancellationToken ct)
+    public async Task<bool> AuthenticateAsync(Stream stream, string code, CancellationToken ct, Action<TabletCapabilities>? onCapabilities = null)
     {
         var kind = new byte[1]; await stream.ReadExactlyAsync(kind, ct);
-        bool paired = kind[0] == (byte)'R', save = kind[0] == (byte)'P';
-        if (!paired && !save && kind[0] != (byte)'T') return false;
+        bool extended = kind[0] is (byte)'r' or (byte)'p' or (byte)'t';
+        byte mode = extended ? (byte)char.ToUpperInvariant((char)kind[0]) : kind[0];
+        bool paired = mode == (byte)'R', save = mode == (byte)'P';
+        if (!paired && !save && mode != (byte)'T') return false;
         var value = new byte[paired ? 32 : 6]; await stream.ReadExactlyAsync(value, ct);
         bool ok;
         if (paired)
@@ -63,6 +65,13 @@ internal sealed class SecurePairing : IDisposable
         {
             await stream.WriteAsync(new byte[] { 0 }, ct);
             return false;
+        }
+        if (extended)
+        {
+            var caps = new byte[12]; await stream.ReadExactlyAsync(caps, ct);
+            var parsed = TabletCapabilities.Parse(caps);
+            if (parsed == null) { await stream.WriteAsync(new byte[] { 0 }, ct); return false; }
+            onCapabilities?.Invoke(parsed);
         }
         if (save)
         {
@@ -99,10 +108,11 @@ internal sealed class SecurePairing : IDisposable
                     using var client = new System.Net.Sockets.TcpClient();
                     await client.ConnectAsync(System.Net.IPAddress.Loopback, ((System.Net.IPEndPoint)listener.LocalEndpoint).Port, timeout.Token);
                     using var accepted = await listener.AcceptTcpClientAsync(timeout.Token);
+                    TabletCapabilities? receivedCaps = null;
                     var serverAuth = Task.Run(async () => {
                         try {
                             using var server = await pairing.OpenAsync(accepted.GetStream(), timeout.Token);
-                            return await pairing.AuthenticateAsync(server, "123456", timeout.Token);
+                            return await pairing.AuthenticateAsync(server, "123456", timeout.Token, caps => receivedCaps = caps);
                         } catch (Exception ex) { ServerLog.Exception("TLS self-test server", ex); throw; }
                     });
                     using var tls = new SslStream(client.GetStream(), false, (_, remote, _, _) =>
@@ -112,17 +122,26 @@ internal sealed class SecurePairing : IDisposable
                     }, timeout.Token);
                     await tls.WriteAsync(new byte[] { kind }, timeout.Token);
                     await tls.WriteAsync(value, timeout.Token);
+                    if (kind == (byte)'t')
+                    {
+                        var caps = new byte[12]; System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(caps, 2944);
+                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(caps.AsSpan(4), 1840);
+                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(caps.AsSpan(8), 120);
+                        await tls.WriteAsync(caps, timeout.Token);
+                    }
                     var response = new byte[1]; await tls.ReadExactlyAsync(response, timeout.Token);
                     byte[]? secret = null;
                     if (expected && kind == (byte)'P') { secret = new byte[32]; await tls.ReadExactlyAsync(secret, timeout.Token); }
                     if ((response[0] == 1) != expected || await serverAuth != expected)
                         throw new InvalidOperationException("TLS pairing self-test failed");
+                    if (kind == (byte)'t' && expected && receivedCaps != new TabletCapabilities(2944,1840,120)) throw new InvalidOperationException("TLS capability test failed");
                     return secret;
                 }
                 finally { listener.Stop(); }
             }
             await Attempt((byte)'T', "000000"u8.ToArray(), false);
             await Attempt((byte)'T', "123456"u8.ToArray(), true);
+            await Attempt((byte)'t', "123456"u8.ToArray(), true);
             if (File.Exists(path)) throw new InvalidOperationException("Temporary authentication persisted a key");
             var token = await Attempt((byte)'P', "123456"u8.ToArray(), true) ?? throw new InvalidOperationException("No pairing token");
             if (File.ReadAllBytes(path).SequenceEqual(token)) throw new InvalidOperationException("Pairing key stored without hashing");

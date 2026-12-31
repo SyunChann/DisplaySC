@@ -16,6 +16,8 @@ if ($TestGpu -or $env:GITHUB_ACTIONS -eq 'true') {
     if ($LASTEXITCODE -ne 0) { throw "Virtual placement test failed" }
     & .\dist\pc\server\TabletDisplay.Server.exe --test-pairing
     if ($LASTEXITCODE -ne 0) { throw "Secure pairing test failed" }
+    & .\dist\pc\server\TabletDisplay.Server.exe --test-adaptive
+    if ($LASTEXITCODE -ne 0) { throw "Adaptive policy test failed" }
 }
 if ($Android) {
     Push-Location android

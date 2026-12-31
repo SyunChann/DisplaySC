@@ -51,6 +51,9 @@ internal static partial class Program
         ServerLog.Info($"저지연 파이프라인: {width}x{height} @{opt.Fps}, 원본 최신 1장, TCP v2");
         using var encoder = new H264Encoder(width, height, opt.Fps, opt.BitrateMbps * 1_000_000);
         ServerLog.Info($"인코더: {encoder.Description}");
+        using var codecRate = opt.AdaptiveBitrate ? encoder.OpenAdaptiveBitrate() : null;
+        var adaptation = codecRate != null ? new AdaptiveBitratePolicy(opt.BitrateMbps) : null;
+        if (opt.AdaptiveBitrate) ServerLog.Info(adaptation == null ? "적응 비트레이트: 인코더 미지원 / 고정 목표" : $"적응 비트레이트: 목표 {adaptation.Current}Mbps, 범위 {adaptation.Floor}~{adaptation.Ceiling}Mbps");
         using var session = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var token = session.Token;
         var mailbox = new RawMailbox(checked(width * height * 3 / 2));
@@ -119,6 +122,7 @@ internal static partial class Program
             long lastCap = 0, lastSent = 0, lastBytes = 0, lastAccepted = 0, lastAge = 0, lastSubmit = 0, lastSend = 0;
             long lastDrop = 0, lastAcquire = 0, lastReadback = 0, lastConvert = 0;
             long lastReport = Stopwatch.GetTimestamp();
+            long peakWriteUs = 0;
             var fh = new byte[13];
 
             async Task Send(List<(byte[] Data, bool KeyFrame, long PtsUs)> packets)
@@ -130,7 +134,9 @@ internal static partial class Program
                     fh[12] = key ? (byte)1 : (byte)0;
                     long before = PtsNow();
                     await WritePacketAsync(stream, fh, data, token);
-                    sendUs += PtsNow() - before;
+                    long writeUs = PtsNow() - before;
+                    sendUs += writeUs;
+                    peakWriteUs = Math.Max(peakWriteUs, writeUs);
                     ageUs += Math.Max(0, PtsNow() - pts);
                     sent++;
                     bytes += 13L + data.Length;
@@ -173,6 +179,21 @@ internal static partial class Program
                     long drop = mailbox.Dropped;
                     long cn = Math.Max(1, cap - lastCap), sn = Math.Max(1, sent - lastSent), en = Math.Max(1, accepted - lastAccepted);
                     ServerLog.Info($"[실측/저지연] 캡처 {(cap-lastCap)/sec:F1}fps, 입력 {(accepted-lastAccepted)/sec:F1}fps, 전송 {(sent-lastSent)/sec:F1}fps, {(bytes-lastBytes)*8/sec/1e6:F1}Mbps, 원본 교체 {drop-lastDrop}장, 대기 {(acq-lastAcquire)/1000.0/cn:F2}ms, 읽기 {(read-lastReadback)/1000.0/cn:F2}ms, 변환 {(conv-lastConvert)/1000.0/cn:F2}ms, 입력 호출 {(submitUs-lastSubmit)/1000.0/en:F2}ms, 전송 호출 {(sendUs-lastSend)/1000.0/sn:F2}ms, 캡처~전송 호출 완료 {(ageUs-lastAge)/1000.0/sn:F2}ms");
+                    if (adaptation != null && codecRate != null)
+                    {
+                        int? nextRate = adaptation.Observe(sent - lastSent, (bytes - lastBytes)*8/sec/1e6, (sendUs - lastSend)/1000.0/sn, peakWriteUs/1000.0, opt.Fps);
+                        if (nextRate is int target)
+                        {
+                            if (codecRate.TrySet(target)) { adaptation.Applied(target); ServerLog.Info($"적응 비트레이트: 목표 {target}Mbps"); }
+                            else
+                            {
+                                // Do not assume the old target stayed unchanged after a rejected/readback-mismatched write.
+                                ServerLog.Warn("적응 비트레이트: 변경 확인 실패, 추가 변경 중단");
+                                adaptation = null;
+                            }
+                        }
+                    }
+                    peakWriteUs = 0;
                     lastReport = now; lastCap = cap; lastSent = sent; lastBytes = bytes; lastAccepted = accepted;
                     lastAge = ageUs; lastSubmit = submitUs; lastSend = sendUs; lastDrop = drop;
                     lastAcquire = acq; lastReadback = read; lastConvert = conv;

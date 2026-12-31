@@ -73,6 +73,10 @@
                                 <ComboBox x:Name="BitrateBox" SelectedIndex="2"><ComboBoxItem Content="15"/><ComboBoxItem Content="25"/><ComboBoxItem Content="40"/><ComboBoxItem Content="60"/><ComboBoxItem Content="80"/></ComboBox>
                             </StackPanel>
                         </Grid>
+                        <CheckBox x:Name="TabletAutoModeBox" Content="태블릿에 맞춰 해상도 / 주사율 자동 선택" Margin="0,10,0,0" Foreground="{DynamicResource Ink}"/>
+                        <TextBlock x:Name="AutoModeHint" Text="자동 선택 시 지정한 해상도와 주사율이 상한입니다." FontSize="11" TextWrapping="Wrap" Foreground="{DynamicResource Muted}" Margin="0,3,0,0"/>
+                        <CheckBox x:Name="AdaptiveBitrateBox" Content="적응형 비트레이트 (실험 · 저지연 모드)" Margin="0,9,0,0" Foreground="{DynamicResource Ink}"/>
+                        <TextBlock Text="지원 인코더에서만 작동, 지정한 Mbps가 상한입니다." FontSize="11" TextWrapping="Wrap" Foreground="{DynamicResource Muted}" Margin="0,3,0,0"/>
                         <Button x:Name="ApplyButton" Content="가상 화면에 적용" HorizontalAlignment="Left" Click="ApplyClick" Margin="0,8,0,0" Visibility="Collapsed"/>
                         <Expander Header="고급 설정" Foreground="{DynamicResource Muted}" FontSize="12" Margin="0,11,0,0">
                             <StackPanel Margin="0,8,0,0">
@@ -142,6 +146,8 @@
                                 <TextBlock x:Name="LatencyText" Text="—" FontSize="22" FontWeight="SemiBold" ToolTip="저지연 모드에서만 측정"/>
                             </StackPanel>
                         </Grid>
+                        <TextBlock x:Name="ActualModeText" Text="전송 모드: —" FontSize="11" Foreground="{DynamicResource Muted}" Margin="0,8,0,0"/>
+                        <TextBlock x:Name="TargetRateText" Text="인코더 목표: —" FontSize="11" Foreground="{DynamicResource Muted}" TextWrapping="Wrap"/>
                         <Expander x:Name="LogExpander" Header="실행 로그" FontSize="12" Foreground="{DynamicResource Muted}" Margin="0,9,0,0">
                             <TextBox x:Name="LogBox" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Height="180" FontFamily="Consolas" FontSize="11"
                                      BorderThickness="0" Padding="8" Background="#102638" Foreground="#DDEBF3" Margin="0,8,0,0"/>

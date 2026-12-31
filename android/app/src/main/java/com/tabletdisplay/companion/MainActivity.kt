@@ -273,6 +273,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
         }
     }
+    @Suppress("DEPRECATION")
+    private fun panelCaps(): PanelCaps? = try {
+        val display = windowManager.defaultDisplay
+        val modes = display.supportedModes
+        val native = modes.maxByOrNull { it.physicalWidth.toLong() * it.physicalHeight } ?: display.mode
+        val width = maxOf(native.physicalWidth, native.physicalHeight)
+        val height = minOf(native.physicalWidth, native.physicalHeight)
+        val maxHz = modes.filter { maxOf(it.physicalWidth,it.physicalHeight) == width && minOf(it.physicalWidth,it.physicalHeight) == height }
+            .maxOfOrNull { it.refreshRate } ?: native.refreshRate
+        // Round nominal 119.88/143.98 Hz rather than truncating to 119/143.
+        val hz = kotlin.math.round(maxHz).toInt()
+        if (width in 800..8192 && height in 600..8192 && hz in 30..240) PanelCaps(width,height,hz) else null
+    } catch (_: Exception) { null }
     private fun connect() {
         if (active != null || retryTask != null) return
         if (!surfaceReady || !surfaceView.holder.surface.isValid) { status.text = "화면 준비 중입니다. 잠시 후 다시 연결하세요."; return }
@@ -284,7 +297,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             !fingerprint.matches(Regex("[A-F0-9]{16}")) || (paired == null && !Regex("[0-9]{6}").matches(token))) {
             status.text = "IPv4 주소, PC 인증 지문 16자리, 첫 연결 코드 6자리를 입력하세요."; return
         }
-        val auth = AuthConfig(token, fingerprint, rememberPc.isChecked, paired)
+        val auth = AuthConfig(token, fingerprint, rememberPc.isChecked, paired, panelCaps())
         val lowLatency = lowLatencyOutput.isChecked
         val retry = autoReconnect.isChecked
         prefs.edit().putString("pc_ip", address).putBoolean("low_latency_output", lowLatency).putBoolean("auto_reconnect", retry).apply()

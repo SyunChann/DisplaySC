@@ -59,7 +59,7 @@ public partial class MainWindow : Window
             if (Environment.GetCommandLineArgs().Contains("--tray") && tray != null) Dispatcher.BeginInvoke(new Action(HideToTray));
             foreach (var box in new[] { AutoModeBox, DisplayBox, ModeBox, BitrateBox, ConversionBox, TransportBox, IpBox })
                 box.SelectionChanged += (_, _) => QueueSettingsSave();
-            foreach (var box in new[] { AutoDisplayBox, LowLatencyBox, KeepAwakeBox, PreserveWindowsBox, ReconnectGraceBox, RememberPlacementBox, DarkModeBox })
+            foreach (var box in new[] { AutoDisplayBox, LowLatencyBox, KeepAwakeBox, PreserveWindowsBox, ReconnectGraceBox, RememberPlacementBox, DarkModeBox, TabletAutoModeBox, AdaptiveBitrateBox })
             {
                 box.Checked += (_, _) => QueueSettingsSave();
                 box.Unchecked += (_, _) => QueueSettingsSave();
@@ -177,6 +177,8 @@ public partial class MainWindow : Window
         PreserveWindowsBox.IsChecked = value.PreserveWindows;
         ReconnectGraceBox.IsChecked = value.ReconnectGrace;
         RememberPlacementBox.IsChecked = value.RememberPlacement;
+        TabletAutoModeBox.IsChecked = value.TabletAutoMode;
+        AdaptiveBitrateBox.IsChecked = value.AdaptiveBitrate;
     }
     private bool SaveSettings()
     {
@@ -202,6 +204,8 @@ public partial class MainWindow : Window
                 PreserveWindows = PreserveWindowsBox.IsChecked == true,
                 ReconnectGrace = ReconnectGraceBox.IsChecked == true,
                 RememberPlacement = RememberPlacementBox.IsChecked == true,
+                TabletAutoMode = TabletAutoModeBox.IsChecked == true,
+                AdaptiveBitrate = AdaptiveBitrateBox.IsChecked == true,
                 DarkMode = DarkModeBox.IsChecked == true,
             };
             ConnectionSettingsStore.Save(value); previousSettings = value; return true;
@@ -301,6 +305,9 @@ public partial class MainWindow : Window
             else if (s.Contains("기존 가상 모니터 재연결:")) SetStatus("재연결 중", "#F7D58B");
             else if (s.Contains("다음 연결 대기 중")) { SetStatus("연결 대기", "#F7D58B"); ClearMetrics(); }
             else if (s.Contains("치명적 오류") || s.Contains("세션 종료(오류)") || s.Contains("연결 코드 불일치")) LogExpander.IsExpanded = true;
+            if (s.Contains("전송 모드: ")) ActualModeText.Text = s[(s.IndexOf("전송 모드: ", StringComparison.Ordinal))..];
+            if (s.Contains("적응 비트레이트: ")) TargetRateText.Text = s[(s.IndexOf("적응 비트레이트: ", StringComparison.Ordinal))..];
+            if (s.Contains("고정 비트레이트 목표: ")) TargetRateText.Text = s[(s.IndexOf("고정 비트레이트 목표: ", StringComparison.Ordinal))..];
             if (s.Contains("[실측"))
             {
                 var match = Performance.Match(s);
@@ -317,7 +324,7 @@ public partial class MainWindow : Window
         if (trayStop != null) trayStop.Enabled = server != null && label != "종료 중" && label != "준비 중";
         StatusDot.Fill = new SolidColorBrush((Color)ColorConverter.ConvertFromString(color));
     }
-    private void ClearMetrics() { FpsText.Text = MbpsText.Text = LatencyText.Text = "—"; }
+    private void ClearMetrics() { FpsText.Text = MbpsText.Text = LatencyText.Text = "—"; ActualModeText.Text = "전송 모드: —"; TargetRateText.Text = "인코더 목표: —"; }
     private void LockSettings(bool locked)
     {
         SettingsPanel.IsEnabled = !locked;
@@ -354,6 +361,8 @@ public partial class MainWindow : Window
         ManualPanel.Visibility = Automatic ? Visibility.Collapsed : Visibility.Visible;
         DisplayBox.IsEnabled = !Automatic;
         AutoModeBox.Visibility = Automatic ? Visibility.Visible : Visibility.Collapsed;
+        if (TabletAutoModeBox != null) TabletAutoModeBox.Visibility = Automatic ? Visibility.Visible : Visibility.Collapsed;
+        if (AutoModeHint != null) AutoModeHint.Visibility = Automatic ? Visibility.Visible : Visibility.Collapsed;
         ModeBox.Visibility = Automatic ? Visibility.Collapsed : Visibility.Visible;
         ApplyButton.Visibility = Automatic ? Visibility.Collapsed : Visibility.Visible;
         AutoHint.Visibility = Automatic ? Visibility.Visible : Visibility.Collapsed;
@@ -452,6 +461,8 @@ public partial class MainWindow : Window
             if (PreserveWindowsBox.IsChecked != true) psi.ArgumentList.Add("--no-preserve-windows");
             if (ReconnectGraceBox.IsChecked != true) psi.ArgumentList.Add("--no-reconnect-grace");
             if (RememberPlacementBox.IsChecked != true) psi.ArgumentList.Add("--no-remember-placement");
+            if (automatic && TabletAutoModeBox.IsChecked == true) psi.ArgumentList.Add("--tablet-auto-mode");
+            if (AdaptiveBitrateBox.IsChecked == true && LowLatencyBox.IsChecked == true) psi.ArgumentList.Add("--adaptive-bitrate");
             psi.Environment["DISPLAYSC_TOKEN"] = token;
             var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
             server = process;

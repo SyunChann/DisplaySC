@@ -17,7 +17,10 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.net.ssl.*
 
 internal data class Pairing(val fingerprint: String, val secret: ByteArray)
-internal data class AuthConfig(val code: String, val pin: String, val remember: Boolean, var paired: Pairing?)
+internal data class PanelCaps(val width: Int, val height: Int, val hz: Int) {
+    fun bytes() = java.nio.ByteBuffer.allocate(12).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(width).putInt(height).putInt(hz).array()
+}
+internal data class AuthConfig(val code: String, val pin: String, val remember: Boolean, var paired: Pairing?, val caps: PanelCaps?)
 internal object PairingStore {
     private const val ALIAS = "DisplaySC-pairing-v1"
     private fun key(): SecretKey {
@@ -78,8 +81,10 @@ internal object SecureConnection {
     fun authenticate(tls: SSLSocket, actual: String, auth: AuthConfig): Pairing? {
         val out = tls.outputStream
         val saved = auth.paired
-        if (saved != null) { out.write('R'.code); out.write(saved.secret) }
-        else { out.write(if (auth.remember) 'P'.code else 'T'.code); out.write(auth.code.toByteArray(Charsets.US_ASCII)) }
+        val mode = if (saved != null) 'R' else if (auth.remember) 'P' else 'T'
+        out.write(if (auth.caps != null) mode.lowercaseChar().code else mode.code)
+        out.write(saved?.secret ?: auth.code.toByteArray(Charsets.US_ASCII))
+        auth.caps?.let { out.write(it.bytes()) }
         out.flush()
         val input = DataInputStream(tls.inputStream)
         if (input.readUnsignedByte() != 1) throw java.io.IOException("등록 또는 연결 코드가 일치하지 않습니다. 기존 등록을 지우고 다시 연결하세요.")

@@ -24,6 +24,8 @@ internal sealed record ConnectionSettings
     public string Conversion { get; init; } = "auto";
     public bool RememberPlacement { get; init; } = true;
     public bool DarkMode { get; init; } = false;
+    public bool TabletAutoMode { get; init; } = false;
+    public bool AdaptiveBitrate { get; init; } = false;
 }
 
 internal static class ConnectionSettingsStore

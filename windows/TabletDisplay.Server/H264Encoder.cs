@@ -18,6 +18,7 @@ internal sealed class H264Encoder : IDisposable
     private bool _disposed;
 
     public string Description { get; }
+    public CodecBitrate? OpenAdaptiveBitrate() => CodecBitrate.TryOpen(_transform.NativePointer);
 
     private const uint MftEnumFlagHardware = 0x00000004;
     private const uint MftEnumFlagSortAndFilter = 0x00000040;

@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using Vortice;
 using TabletDisplay.Shared;
+using TabletDisplay.Manager.Services;
 using System.Security.Cryptography;
 using System.Text;
 using Vortice.Direct3D;
@@ -26,6 +27,9 @@ internal sealed class Options
     public int Height = 0;
     public bool ListOnly = false;
     public bool AutoDisplay = false;
+    public bool TabletAutoMode = false;
+    public bool AdaptiveBitrate = false;
+    public Options WithMode(DisplayModes.Mode mode) { var copy = (Options)MemberwiseClone(); copy.Width = mode.Width; copy.Height = mode.Height; copy.Fps = mode.Hz; return copy; }
     public bool KeepAwake = false;
     public bool PreserveWindows = true;
     public bool ReconnectGrace = true;
@@ -51,6 +55,8 @@ internal sealed class Options
                 case "--height": o.Height = int.Parse(Next()); break;
                 case "--list": o.ListOnly = true; break;
                 case "--auto-display": o.AutoDisplay = true; break;
+                case "--tablet-auto-mode": o.TabletAutoMode = true; break;
+                case "--adaptive-bitrate": o.AdaptiveBitrate = true; break;
                 case "--keep-awake": o.KeepAwake = true; break;
                 case "--no-preserve-windows": o.PreserveWindows = false; break;
                 case "--no-remember-placement": o.RememberPlacement = false; break;
@@ -62,7 +68,7 @@ internal sealed class Options
                     }; break;
                 case "--serial": o.Serial = true; break;
                 case "--help":
-                    Console.WriteLine("사용법: TabletDisplay.Server [--list] [--source GDI이름 | --display N] [--bind IPv4] [--fps 1..144] [--port 47800] [--bitrate Mbps] [--width W --height H] [--serial] [--conversion auto|gpu|cpu] [--auto-display --width W --height H] [--keep-awake] [--no-preserve-windows] [--no-reconnect-grace] [--no-remember-placement]");
+                    Console.WriteLine("사용법: TabletDisplay.Server [--list] [--source GDI이름 | --display N] [--bind IPv4] [--fps 1..144] [--port 47800] [--bitrate Mbps] [--width W --height H] [--serial] [--conversion auto|gpu|cpu] [--auto-display --width W --height H] [--keep-awake] [--no-preserve-windows] [--no-reconnect-grace] [--no-remember-placement] [--tablet-auto-mode] [--adaptive-bitrate]");
                     Environment.Exit(0); break;
                 default: throw new ArgumentException($"알 수 없는 옵션: {args[i]} (--help 참고)");
             }
@@ -100,6 +106,7 @@ internal static partial class Program
             if (args.Length == 1 && args[0] == "--test-gpu") { GpuNv12Converter.SelfTest(); return 0; }
             if (args.Length == 1 && args[0] == "--test-window-layout") { WindowPlacementSnapshot.SelfTest(); return 0; }
             if (args.Length == 1 && args[0] == "--test-virtual-placement") { VirtualPlacement.SelfTest(); return 0; }
+            if (args.Length == 1 && args[0] == "--test-adaptive") { TabletModePolicy.SelfTest(); AdaptiveBitratePolicy.SelfTest(); return 0; }
             if (args.Length == 1 && args[0] == "--test-pairing") { await SecurePairing.SelfTestAsync(); return 0; }
             if (args.Length == 1 && args[0] == "--test-reconnect") { await PeerMonitor.SelfTestAsync(); return 0; }
             return await RunAsync(args);
@@ -203,12 +210,14 @@ internal static partial class Program
         // Ownership survives only the bounded reconnect grace, never server shutdown.
         bool heldVdd = false;
         DisplayTopology.Target? heldTarget = null;
+        DisplayModes.Mode? heldMode = null;
+        TabletCapabilities? heldCaps = null;
         long graceUntil = 0;
         SessionPowerRequest? powerRequest = null;
         async Task ReleaseVddAsync()
         {
             var release = heldVdd;
-            heldVdd = false; heldTarget = null; graceUntil = 0;
+            heldVdd = false; heldTarget = null; heldMode = null; heldCaps = null; graceUntil = 0;
             powerRequest?.Dispose(); powerRequest = null;
             if (!release || auto == null) return;
             try { await auto.DisableAsync(cleanup: true); }
@@ -253,6 +262,8 @@ internal static partial class Program
                 PeerMonitor? peer = null;
                 System.Net.Security.SslStream? secure = null;
                 bool authenticated = false, streaming = false, transportFailure = false;
+                TabletCapabilities? caps = null;
+                Options sessionOpt = opt;
                 try
                 {
                     client.NoDelay = true;
@@ -263,7 +274,7 @@ internal static partial class Program
                         double remaining = heldVdd ? Math.Min(8, RemainingGrace()) : 8;
                         authTimeout.CancelAfter(TimeSpan.FromSeconds(Math.Max(0.001, remaining)));
                         secure = await pairing.OpenAsync(client.GetStream(), authTimeout.Token);
-                        if (!await pairing.AuthenticateAsync(secure, opt.Token, authTimeout.Token))
+                        if (!await pairing.AuthenticateAsync(secure, opt.Token, authTimeout.Token, value => caps = value))
                         {
                             ServerLog.Warn("연결 코드 불일치");
                             // Preserve the existing pairing rate limit without extending grace.
@@ -275,26 +286,31 @@ internal static partial class Program
                     peer = new PeerMonitor(secure!, session);
                     if (auto != null)
                     {
-                        DisplayTopology.Target? target = heldVdd && heldTarget != null && RemainingGrace() > 0
-                            ? auto.ReuseActive(heldTarget, opt.Width, opt.Height, opt.Fps) : null;
+                        var requestedCaps = opt.TabletAutoMode ? caps : null;
+                        if (opt.TabletAutoMode && caps == null) ServerLog.Info("태블릿 정보 없음: PC 선택 모드 사용");
+                        DisplayTopology.Target? target = heldVdd && heldTarget != null && heldMode != null && heldCaps == requestedCaps && RemainingGrace() > 0
+                            ? auto.ReuseActive(heldTarget, heldMode.Width, heldMode.Height, heldMode.Hz) : null;
                         if (heldVdd && target == null) await ReleaseVddAsync();
                         session.Token.ThrowIfCancellationRequested();
                         if (opt.KeepAwake && powerRequest == null) powerRequest = SessionPowerRequest.TryCreate();
                         if (target == null)
                         {
                             heldVdd = true; // cleanup even if activation/configuration fails
-                            target = await auto.EnableAsync(opt.Width, opt.Height, opt.Fps, session.Token);
+                            target = await auto.EnableAsync(opt.Width, opt.Height, opt.Fps, session.Token, requestedCaps);
                         }
                         else
                         {
                             ServerLog.Info($"기존 가상 모니터 재연결: {target.Source}, 유예 잔여 {RemainingGrace():F1}초");
                         }
                         heldTarget = target;
+                        heldMode = DisplayModes.Current(target.Source) ?? throw new InvalidOperationException("확장 화면 모드 확인 실패");
+                        heldCaps = requestedCaps;
+                        sessionOpt = opt.WithMode(heldMode);
                         sessionDisplays = EnumerateDisplays();
                         display = sessionDisplays.SingleOrDefault(d => !d.IsPrimary && d.Name.Equals(target.Source, StringComparison.OrdinalIgnoreCase))
                             ?? throw new InvalidOperationException("자동 생성된 DXGI 화면을 찾을 수 없습니다.");
                         outW = display.Width; outH = display.Height;
-                        if (outW != opt.Width || outH != opt.Height || target.RefreshHz + 0.5 < opt.Fps)
+                        if (outW != sessionOpt.Width || outH != sessionOpt.Height || target.RefreshHz + 0.5 < sessionOpt.Fps)
                             throw new InvalidOperationException("자동 화면 해상도 또는 주사율이 요청과 다릅니다.");
                     }
                     else if (opt.KeepAwake) powerRequest = SessionPowerRequest.TryCreate();
@@ -303,8 +319,14 @@ internal static partial class Program
                         throw new InvalidOperationException("가상 화면 연결이 변경되었습니다. 서버를 다시 시작하세요.");
                     session.Token.ThrowIfCancellationRequested();
                     streaming = true;
-                    if (opt.Serial) await StreamToClientAsync(secure!, display, outW, outH, opt, session.Token);
-                    else await StreamPipelinedAsync(secure!, display, outW, outH, opt, session.Token);
+                    ServerLog.Info($"전송 모드: {outW}x{outH} / {sessionOpt.Fps}Hz");
+                    ServerLog.Info($"고정 비트레이트 목표: {sessionOpt.BitrateMbps}Mbps");
+                    if (sessionOpt.Serial)
+                    {
+                        if (sessionOpt.AdaptiveBitrate) ServerLog.Info("직렬 경로: 고정 비트레이트 사용");
+                        await StreamToClientAsync(secure!, display, outW, outH, sessionOpt, session.Token);
+                    }
+                    else await StreamPipelinedAsync(secure!, display, outW, outH, sessionOpt, session.Token);
                     transportFailure = peer.EndedUnexpectedly;
                     ServerLog.Info("세션 종료: " + peer.Description);
                 }
