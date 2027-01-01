@@ -90,7 +90,7 @@ internal sealed record DisplayInfo(int Index, IDXGIAdapter1 Adapter, IDXGIOutput
 
 internal static partial class Program
 {
-    private static async Task<int> Main(string[] args)
+    private static int Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
@@ -107,14 +107,23 @@ internal static partial class Program
             if (args.Length == 1 && args[0] == "--test-window-layout") { WindowPlacementSnapshot.SelfTest(); return 0; }
             if (args.Length == 1 && args[0] == "--test-virtual-placement") { VirtualPlacement.SelfTest(); return 0; }
             if (args.Length == 1 && args[0] == "--test-adaptive") { TabletModePolicy.SelfTest(); AdaptiveBitratePolicy.SelfTest(); return 0; }
-            if (args.Length == 1 && args[0] == "--test-pairing") { await SecurePairing.SelfTestAsync(); return 0; }
-            if (args.Length == 1 && args[0] == "--test-reconnect") { await PeerMonitor.SelfTestAsync(); return 0; }
-            return await RunAsync(args);
+            if (args.Length == 1 && args[0] == "--test-pairing") { SecurePairing.SelfTestAsync().GetAwaiter().GetResult(); return 0; }
+            if (args.Length == 1 && args[0] == "--test-reconnect") { PeerMonitor.SelfTestAsync().GetAwaiter().GetResult(); return 0; }
+            if (args.Length == 1 && args[0] == "--test-vdd-guard") { VddGuard.SelfTest(); return 0; }
+            if (args.Length == 1 && args[0] == "--list") return RunAsync(args).GetAwaiter().GetResult();
+            // Hold on the synchronous main thread across all async server/cleanup work.
+            using var guard = VddGuard.Acquire();
+            if (args.Length == 1 && args[0] == "--cleanup-vdd")
+            {
+                new AutoVirtualDisplay(preserveWindows: true, rememberPlacement: false).InitializeAsync(allowMissing: true).GetAwaiter().GetResult();
+                return 0;
+            }
+            return RunAsync(args).GetAwaiter().GetResult();
         }
         catch (Exception ex)
         {
             ServerLog.Exception("치명적 오류로 종료", ex);
-            PauseBeforeExit();
+            if (!args.Contains("--cleanup-vdd")) PauseBeforeExit();
             return 1;
         }
     }
@@ -209,6 +218,7 @@ internal static partial class Program
 
         // Ownership survives only the bounded reconnect grace, never server shutdown.
         bool heldVdd = false;
+        bool cleanupFailed = false;
         DisplayTopology.Target? heldTarget = null;
         DisplayModes.Mode? heldMode = null;
         TabletCapabilities? heldCaps = null;
@@ -223,6 +233,7 @@ internal static partial class Program
             try { await auto.DisableAsync(cleanup: true); }
             catch (Exception ex)
             {
+                cleanupFailed = true;
                 ServerLog.Exception("가상 모니터 정리 실패. 장치 관리자에서 MTT VDD 상태 확인", ex);
                 cts.Cancel();
             }
@@ -377,7 +388,7 @@ internal static partial class Program
             listener.Stop();
             await ReleaseVddAsync();
         }
-        return 0;
+        return cleanupFailed ? 1 : 0;
     }
 
     private static List<DisplayInfo> EnumerateDisplays()

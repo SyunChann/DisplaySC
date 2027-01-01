@@ -19,6 +19,7 @@ namespace TabletDisplay.Manager;
 public partial class MainWindow : Window
 {
     private Process? server;
+    private bool serverOwnsVdd;
     private string? adb;
     private bool usbMapped;
     private bool busy;
@@ -50,7 +51,7 @@ public partial class MainWindow : Window
         VersionText.Text = "v" + ReleaseInfo.Current + " · 태블릿 확장 모니터";
         StateChanged += (_, _) => { if (WindowState == WindowState.Minimized) HideToTray(); };
         saveTimer.Tick += (_, _) => { saveTimer.Stop(); SaveSettings(); };
-        Loaded += (_, _) => {
+        Loaded += async (_, _) => {
             if (settingsReady) return;
             LoadSettings();
             settingsReady = true;
@@ -63,6 +64,13 @@ public partial class MainWindow : Window
             {
                 box.Checked += (_, _) => QueueSettingsSave();
                 box.Unchecked += (_, _) => QueueSettingsSave();
+            }
+            if (Automatic)
+            {
+                busy = true; StartButton.IsEnabled = false; LockSettings(true);
+                SetStatus("가상 화면 확인 중", "#F7D58B");
+                try { await RecoverIdleVddAsync(); }
+                finally { busy = false; Reset(); }
             }
         };
         Closing += (_, e) =>
@@ -466,6 +474,7 @@ public partial class MainWindow : Window
             psi.Environment["DISPLAYSC_TOKEN"] = token;
             var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
             server = process;
+            serverOwnsVdd = automatic;
             process.OutputDataReceived += (_, a) => {
                 if (a.Data == null) return;
                 Log(a.Data, process);
@@ -505,8 +514,10 @@ public partial class MainWindow : Window
     private async Task StopServerAsync()
     {
         var p = server; server = null;
+        bool recover = serverOwnsVdd; serverOwnsVdd = false;
         if (p == null) return;
         var elapsed = Stopwatch.StartNew();
+        bool clean = false;
         try
         {
             if (!p.HasExited)
@@ -515,13 +526,33 @@ public partial class MainWindow : Window
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(55));
                 await p.WaitForExitAsync(timeout.Token);
             }
+            clean = p.ExitCode == 0;
+            if (recover && DisplayTopology.GetActive().Any(t => t.IsKnownVdd)) clean = false;
         }
         catch (Exception ex)
         {
             Log("서버 정상 종료 실패: " + ex.Message + ". MTT 가상 모니터가 남으면 재시작하거나 장치 관리자에서 비활성화하세요.");
-            try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+            try
+            {
+                if (!p.HasExited) p.Kill(entireProcessTree: true);
+                using var killed = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await p.WaitForExitAsync(killed.Token);
+            }
+            catch { /* recovery guard refuses to interfere with a still-running server */ }
         }
         finally { p.Dispose(); Log($"서버 종료 대기: {elapsed.Elapsed.TotalMilliseconds:F0}ms"); }
+        if (recover && !clean) await RecoverIdleVddAsync();
+    }
+    private async Task RecoverIdleVddAsync()
+    {
+        try
+        {
+            var serverPath = Path.Combine(AppContext.BaseDirectory, "server", "TabletDisplay.Server.exe");
+            var result = await ProcessRunner.RunAsync(serverPath, new[] { "--cleanup-vdd" }, timeoutMs: 45000, utf8: true);
+            if (!string.IsNullOrWhiteSpace(result.Combined)) Log(result.Combined);
+            if (!result.Success) throw new InvalidOperationException($"가상 화면 정리 실패 (종료 코드 {result.ExitCode}). 실행 로그를 확인하세요.");
+        }
+        catch (Exception ex) { Log(ex.Message); LogExpander.IsExpanded = true; }
     }
     private async Task RemoveUsb()
     {

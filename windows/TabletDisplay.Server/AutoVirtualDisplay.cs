@@ -17,8 +17,6 @@ internal sealed class AutoVirtualDisplay
             $ids = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction SilentlyContinue).Data
             $ids -contains 'Root\MttVDD' -or $ids -contains 'MttVDD'
         })
-        if ($matches.Count -ne 1) { throw "Expected exactly one installed MTT VDD device; found $($matches.Count)." }
-        $dev = $matches[0]
         """;
     private readonly bool _preserveWindows;
     private readonly bool _rememberPlacement;
@@ -107,14 +105,24 @@ internal sealed class AutoVirtualDisplay
             throw new InvalidOperationException("자동 가상 모니터 모드는 관리자 권한으로 DisplaySC를 실행해야 합니다.");
     }
 
-    public async Task InitializeAsync()
+    public async Task<bool> InitializeAsync(bool allowMissing = false)
     {
         RequireAdministrator();
-        _deviceId = await CommandAsync("probe");
+        var id = await CommandAsync("probe", allowMissing);
+        if (id == "DISPLAYSC_NO_MTT")
+        {
+            // A genuinely absent driver is not a startup error; never hide a visible unclassified VDD.
+            if (DisplayTopology.GetActive().Any(t => t.IsKnownVdd))
+                throw new InvalidOperationException("MTT 가상 화면이 있으나 장치를 식별하지 못했습니다.");
+            ServerLog.Info("MTT VDD 미설치: 대기 화면 정리 생략");
+            return false;
+        }
+        _deviceId = id;
         await DisableAsync(); // idle: no VDD desktop, including a previously enabled MTT
+        return true;
     }
 
-    private async Task<string> CommandAsync(string action)
+    private async Task<string> CommandAsync(string action, bool allowMissing = false)
     {
         if (action is not ("probe" or "enable" or "disable"))
             throw new ArgumentException("Unknown device operation");
@@ -126,7 +134,8 @@ internal sealed class AutoVirtualDisplay
             SetDeviceState(instanceId, action);
             return instanceId;
         }
-        string script = DeviceScript + "\n[Console]::WriteLine($dev.InstanceId)";
+        string script = DeviceScript + (allowMissing ? "\nif ($matches.Count -eq 0) { [Console]::WriteLine('DISPLAYSC_NO_MTT'); exit 0 }" : "") +
+            "\nif ($matches.Count -ne 1) { throw \"Expected exactly one installed MTT VDD device; found $($matches.Count).\" }\n[Console]::WriteLine($matches[0].InstanceId)";
         var psi = new ProcessStartInfo
         {
             FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe"),
@@ -150,6 +159,7 @@ internal sealed class AutoVirtualDisplay
             throw new InvalidOperationException("MTT VDD 제어 실패: " + (await stderr).Trim());
         if (_deviceId != null && !string.Equals(_deviceId, result, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("MTT VDD 장치 인스턴스가 변경되었습니다.");
+        if (allowMissing && result == "DISPLAYSC_NO_MTT") return result;
         // Device status and state transitions are handled through Configuration Manager.
         SetDeviceState(result, action);
         return result;
@@ -171,7 +181,11 @@ internal sealed class AutoVirtualDisplay
     public async Task DisableAsync(bool cleanup = false)
     {
         CheckSafeTopology(cleanup);
-        if (_rememberPlacement && _placementOwned) VirtualPlacement.Save();
+        if (_rememberPlacement && _placementOwned)
+        {
+            try { VirtualPlacement.Save(); }
+            catch (Exception ex) { ServerLog.Warn("가상 화면 배치 저장 실패, 정리 계속: " + ex.Message); }
+        }
         _placementOwned = false;
         // Startup cleanup only takes a snapshot when a VDD is actually present.
         // Do not let a diagnostic/optional feature interfere with device cleanup.
@@ -195,14 +209,16 @@ internal sealed class AutoVirtualDisplay
         await CommandAsync("disable");
         for (int i = 0; i < 100; i++)
         {
-            if (!DisplayTopology.GetActive().Any(t => t.IsKnownVdd))
+            CheckConfigRet(CM_Locate_DevNodeW(out uint device, _deviceId!, 0), "비활성화 상태 확인");
+            if (GetProblem(device) == CmProbDisabled && IsPersistentlyDisabled(device) &&
+                !DisplayTopology.GetActive().Any(t => t.IsKnownVdd))
             {
                 ServerLog.Info($"MTT 가상 모니터 비활성화 완료 ({elapsed.Elapsed.TotalMilliseconds:F0}ms)");
                 return;
             }
             await Task.Delay(100);
         }
-        throw new InvalidOperationException("MTT 가상 화면이 아직 활성 상태입니다. 장치 관리자에서 확인하세요.");
+        throw new InvalidOperationException("MTT 장치 비활성화 또는 가상 화면 제거를 확인하지 못했습니다. 장치 관리자에서 확인하세요.");
     }
 
     // Reuse only the exact previously authenticated VDD, still independent and

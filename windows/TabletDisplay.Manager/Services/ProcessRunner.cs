@@ -12,7 +12,7 @@ public static class ProcessRunner
         public string Combined => (StdOut + StdErr).Trim();
     }
 
-    public static async Task<Result> RunAsync(string fileName, IEnumerable<string> args, int timeoutMs = 15000)
+    public static async Task<Result> RunAsync(string fileName, IEnumerable<string> args, int timeoutMs = 15000, bool utf8 = false)
     {
         var psi = new ProcessStartInfo
         {
@@ -22,6 +22,7 @@ public static class ProcessRunner
             UseShellExecute = false,
             CreateNoWindow = true,
         };
+        if (utf8) psi.StandardOutputEncoding = psi.StandardErrorEncoding = System.Text.Encoding.UTF8;
         foreach (var a in args) psi.ArgumentList.Add(a);
 
         using var proc = new Process { StartInfo = psi };
