@@ -45,9 +45,16 @@ internal sealed class SecurePairing : IDisposable
         }
         catch { ssl.Dispose(); throw; }
     }
-    public async Task<bool> AuthenticateAsync(Stream stream, string code, CancellationToken ct, Action<TabletCapabilities>? onCapabilities = null)
+    public async Task<bool> AuthenticateAsync(Stream stream, string code, CancellationToken ct, Action<TabletCapabilities>? onCapabilities = null, Action? onPreview = null)
     {
         var kind = new byte[1]; await stream.ReadExactlyAsync(kind, ct);
+        if (kind[0] == (byte)'I')
+        {
+            // Certificate preview only. No credentials, no token, no VDD, no session.
+            onPreview?.Invoke();
+            await stream.WriteAsync(new byte[] { 0 }, ct);
+            return false;
+        }
         bool extended = kind[0] is (byte)'r' or (byte)'p' or (byte)'t';
         byte mode = extended ? (byte)char.ToUpperInvariant((char)kind[0]) : kind[0];
         bool paired = mode == (byte)'R', save = mode == (byte)'P';
@@ -109,10 +116,11 @@ internal sealed class SecurePairing : IDisposable
                     await client.ConnectAsync(System.Net.IPAddress.Loopback, ((System.Net.IPEndPoint)listener.LocalEndpoint).Port, timeout.Token);
                     using var accepted = await listener.AcceptTcpClientAsync(timeout.Token);
                     TabletCapabilities? receivedCaps = null;
+                    bool preview = false;
                     var serverAuth = Task.Run(async () => {
                         try {
                             using var server = await pairing.OpenAsync(accepted.GetStream(), timeout.Token);
-                            return await pairing.AuthenticateAsync(server, "123456", timeout.Token, caps => receivedCaps = caps);
+                            return await pairing.AuthenticateAsync(server, "123456", timeout.Token, caps => receivedCaps = caps, () => preview = true);
                         } catch (Exception ex) { ServerLog.Exception("TLS self-test server", ex); throw; }
                     });
                     using var tls = new SslStream(client.GetStream(), false, (_, remote, _, _) =>
@@ -134,11 +142,14 @@ internal sealed class SecurePairing : IDisposable
                     if (expected && kind == (byte)'P') { secret = new byte[32]; await tls.ReadExactlyAsync(secret, timeout.Token); }
                     if ((response[0] == 1) != expected || await serverAuth != expected)
                         throw new InvalidOperationException("TLS pairing self-test failed");
+                    if (preview != (kind == (byte)'I')) throw new InvalidOperationException("TLS preview self-test failed");
                     if (kind == (byte)'t' && expected && receivedCaps != new TabletCapabilities(2944,1840,120)) throw new InvalidOperationException("TLS capability test failed");
                     return secret;
                 }
                 finally { listener.Stop(); }
             }
+            await Attempt((byte)'I', Array.Empty<byte>(), false);
+            if (File.Exists(path)) throw new InvalidOperationException("Certificate preview must not create a token");
             await Attempt((byte)'T', "000000"u8.ToArray(), false);
             await Attempt((byte)'T', "123456"u8.ToArray(), true);
             await Attempt((byte)'t', "123456"u8.ToArray(), true);

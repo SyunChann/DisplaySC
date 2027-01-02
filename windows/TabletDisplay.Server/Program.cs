@@ -286,8 +286,10 @@ internal static partial class Program
                         double remaining = heldVdd ? Math.Min(8, RemainingGrace()) : 8;
                         authTimeout.CancelAfter(TimeSpan.FromSeconds(Math.Max(0.001, remaining)));
                         secure = await pairing.OpenAsync(client.GetStream(), authTimeout.Token);
-                        if (!await pairing.AuthenticateAsync(secure, opt.Token, authTimeout.Token, value => caps = value))
+                        bool preview = false;
+                        if (!await pairing.AuthenticateAsync(secure, opt.Token, authTimeout.Token, value => caps = value, () => preview = true))
                         {
+                            if (preview) { ServerLog.Info("PC 인증 지문 확인 요청 완료 (인증/가상 화면 생성 없음)"); continue; }
                             ServerLog.Warn("연결 코드 불일치");
                             // Preserve the existing pairing rate limit without extending grace.
                             await Task.Delay(TimeSpan.FromSeconds(heldVdd ? Math.Min(1, RemainingGrace()) : 1), cts.Token);

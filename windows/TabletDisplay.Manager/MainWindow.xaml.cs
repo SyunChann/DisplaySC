@@ -270,7 +270,7 @@ public partial class MainWindow : Window
     private void RefreshStartup()
     {
         startupReady = false;
-        try { StartupBox.IsChecked = StartupTask.IsEnabled(); startupReady = true; }
+        try { StartupBox.IsChecked = StartupTask.IsEnabled(); StartupBox.IsEnabled = true; startupReady = true; }
         catch (Exception ex) { StartupBox.IsEnabled = false; Log("자동 실행 상태 확인 실패: " + ex.Message); }
     }
     private void StartupClick(object sender, RoutedEventArgs e)
@@ -493,7 +493,7 @@ public partial class MainWindow : Window
                         if (ReferenceEquals(server, process))
                         {
                             pairAddress = bind; pairToken = token;
-                            PairInfo.Text = $"{(Usb ? "USB" : "Wi-Fi")} · 주소: {bind}\n연결 코드: {token}\n인증 지문: {pairFingerprint}";
+                            PairInfo.Text = $"{(Usb ? "USB" : "Wi-Fi")} · 주소: {bind}\n연결 코드: {token}\n인증 지문: {pairFingerprint}\n태블릿에 표시된 지문과 비교 후 승인";
                             CopyButton.IsEnabled = true;
                             SetStatus("연결 대기", "#F7D58B");
                         }

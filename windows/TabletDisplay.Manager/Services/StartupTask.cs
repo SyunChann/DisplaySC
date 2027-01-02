@@ -21,7 +21,7 @@ internal static class StartupTask
     {
         dynamic folder = Service().GetFolder("\\");
         try { dynamic task = folder.GetTask(Name); return (bool)task.Enabled; }
-        catch (COMException ex) when (ex.HResult == unchecked((int)0x80070002)) { return false; }
+        catch (Exception ex) when (ex.HResult == unchecked((int)0x80070002)) { return false; }
     }
     internal static void Set(bool enabled)
     {
@@ -30,7 +30,7 @@ internal static class StartupTask
         if (!enabled)
         {
             try { folder.DeleteTask(Name, 0); }
-            catch (COMException ex) when (ex.HResult == unchecked((int)0x80070002)) { }
+            catch (Exception ex) when (ex.HResult == unchecked((int)0x80070002)) { }
             return;
         }
         var exe = Environment.ProcessPath ?? throw new InvalidOperationException("실행 파일 확인 실패");

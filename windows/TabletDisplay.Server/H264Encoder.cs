@@ -89,18 +89,23 @@ internal sealed class H264Encoder : IDisposable
             return null;
         }
         ServerLog.Info($"인코더 후보 {(hardware ? "하드웨어" : "소프트웨어")} {count}개 발견");
+        var candidates = new List<(IMFActivate Activate, string Name)>();
         try
         {
             for (int i = 0; i < count; i++)
             {
                 IntPtr p = Marshal.ReadIntPtr(activatesPtr, i * IntPtr.Size);
-                // IMFActivate 래퍼가 포인터 소유권을 가지므로 Dispose가 곧 Release다.
-                // 여기서 Marshal.Release를 또 하면 이중 해제로 네이티브 크래시가 난다. (기존 버그)
-                using var activate = new IMFActivate(p);
+                // Own each enumerated IMFActivate exactly once, including unused fallback candidates.
+                var activate = new IMFActivate(p);
                 string name = "(이름 없음)";
                 try { name = activate.GetAllocatedString(TransformAttributeKeys.MftFriendlyNameAttribute) ?? name; }
                 catch { /* 이름 없어도 진행 */ }
-
+                candidates.Add((activate, name));
+            }
+            // Prefer NVENC on NVIDIA-equipped systems; stable sorting preserves all other fallbacks.
+            foreach (var (activate, name) in candidates.OrderByDescending(c =>
+                hardware && (c.Name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase) || c.Name.Contains("NVENC", StringComparison.OrdinalIgnoreCase))))
+            {
                 IMFTransform? transform = null;
                 try
                 {
@@ -121,6 +126,7 @@ internal sealed class H264Encoder : IDisposable
         }
         finally
         {
+            foreach (var candidate in candidates) candidate.Activate.Dispose();
             Marshal.FreeCoTaskMem(activatesPtr);
         }
     }

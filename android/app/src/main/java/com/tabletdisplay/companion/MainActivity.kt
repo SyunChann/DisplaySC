@@ -53,6 +53,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var lowLatencyOutput: CheckBox
     private lateinit var autoReconnect: CheckBox
     private var foreground = false
+    private var verificationSocket: Socket? = null
+    private var verificationDialog: android.app.AlertDialog? = null
     private var retryTask: Runnable? = null
     private var retryCount = 0
     private val maxRetries = 3
@@ -107,7 +109,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         ip = EditText(this).apply { hint = "PC IPv4 주소"; setSingleLine(); setText(prefs.getString("pc_ip", "127.0.0.1")); setTextColor(Color.WHITE) }
         code = EditText(this).apply { hint = "연결 코드 6자리 (등록된 PC는 생략)"; inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD; setSingleLine(); setTextColor(Color.WHITE) }
         pin = EditText(this).apply {
-            hint = "PC 인증 지문 16자리"; setSingleLine()
+            hint = "인증 지문 (선택 입력)"; setSingleLine()
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
             setText(PairingStore.load(prefs)?.fingerprint?.take(16) ?: "")
         }
@@ -148,6 +150,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 addView(code, LinearLayout.LayoutParams(0, -2, 1f))
                 addView(pin, LinearLayout.LayoutParams(0, -2, 1f))
             })
+            addView(TextView(this@MainActivity).apply { text = "지문을 비워 두면 PC 지문을 확인하는 창이 열립니다."; textSize = 12f })
             addView(rememberPc); addView(lowLatencyOutput); addView(autoReconnect)
             addView(Button(this@MainActivity).apply { text = "연결"; setOnClickListener { connect() } })
             addView(status)
@@ -251,14 +254,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             surfaceView.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.CENTER)
     }
     private fun scanPc() {
-        if (active != null || retryTask != null) return
+        if (active != null || retryTask != null || verificationSocket != null || verificationDialog != null) return
         scanButton.isEnabled = false; status.text = "같은 LAN의 DisplaySC PC를 검색 중…"
         thread(name = "DisplaySC-discovery", isDaemon = true) {
             val pcs = try { PcDiscovery.find() } catch (_: Exception) { emptyList() }
             runOnUiThread {
                 if (isDestroyed || !foreground) { if (!isDestroyed) scanButton.isEnabled = true; return@runOnUiThread }
                 scanButton.isEnabled = true
-                if (active != null || retryTask != null) return@runOnUiThread
+                if (active != null || retryTask != null || verificationSocket != null || verificationDialog != null) return@runOnUiThread
                 if (pcs.isEmpty()) {
                     status.text = "PC를 찾지 못했습니다. 서버와 UDP 47801 방화벽을 확인하거나 IP를 직접 입력하세요."
                     return@runOnUiThread
@@ -268,7 +271,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 android.app.AlertDialog.Builder(this).setTitle("연결할 PC 선택").setItems(labels) { _, index ->
                     val pc = pcs[index]; ip.setText(pc.address); code.setText("")
                     pin.setText(if (pc.fingerprint == saved?.fingerprint) saved?.fingerprint?.take(16) ?: "" else "")
-                    status.text = if (pc.fingerprint == saved?.fingerprint) "등록된 PC입니다. 연결을 누르세요." else "PC 화면의 연결 코드와 인증 지문을 입력하세요."
+                    status.text = if (pc.fingerprint == saved?.fingerprint) "등록된 PC입니다. 연결을 누르세요." else "PC 화면의 연결 코드만 입력하고 연결을 누르세요."
                 }.setNegativeButton("취소", null).show()
             }
         }
@@ -287,22 +290,78 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (width in 800..8192 && height in 600..8192 && hz in 30..240) PanelCaps(width,height,hz) else null
     } catch (_: Exception) { null }
     private fun connect() {
-        if (active != null || retryTask != null) return
+        if (active != null || retryTask != null || verificationSocket != null || verificationDialog != null) return
         if (!surfaceReady || !surfaceView.holder.surface.isValid) { status.text = "화면 준비 중입니다. 잠시 후 다시 연결하세요."; return }
         val address = ip.text.toString().trim(); val token = code.text.toString().trim()
         val fingerprint = pin.text.toString().trim().uppercase(java.util.Locale.ROOT).replace(" ", "").replace("-", "")
         val saved = PairingStore.load(prefs)
         val paired = if (token.isEmpty() && saved != null && fingerprint == saved.fingerprint.take(16)) saved else null
         if (address.split('.').let { it.size != 4 || it.any { x -> x.toIntOrNull()?.let { n -> n !in 0..255 } ?: true } } ||
-            !fingerprint.matches(Regex("[A-F0-9]{16}")) || (paired == null && !Regex("[0-9]{6}").matches(token))) {
-            status.text = "IPv4 주소, PC 인증 지문 16자리, 첫 연결 코드 6자리를 입력하세요."; return
+            (fingerprint.isNotEmpty() && !fingerprint.matches(Regex("[A-F0-9]{16}"))) || (paired == null && !Regex("[0-9]{6}").matches(token))) {
+            status.text = "IPv4 주소와 첫 연결 코드 6자리를 입력하세요. 지문은 비워 두어도 됩니다."; return
         }
-        val auth = AuthConfig(token, fingerprint, rememberPc.isChecked, paired, panelCaps())
+        val remember = rememberPc.isChecked
+        val caps = panelCaps()
         val lowLatency = lowLatencyOutput.isChecked
         val retry = autoReconnect.isChecked
+        if (paired == null && fingerprint.isEmpty()) {
+            verifyPc(address, token, remember, caps, lowLatency, retry)
+        } else {
+            val expected = if (saved != null && fingerprint == saved.fingerprint.take(16)) saved.fingerprint else fingerprint
+            beginConnection(address, AuthConfig(token, expected, remember, paired, caps), lowLatency, retry)
+        }
+    }
+    private fun beginConnection(address: String, auth: AuthConfig, lowLatency: Boolean, retry: Boolean) {
+        if (!foreground || isDestroyed || active != null || retryTask != null || !surfaceReady || !surfaceView.holder.surface.isValid) return
         prefs.edit().putString("pc_ip", address).putBoolean("low_latency_output", lowLatency).putBoolean("auto_reconnect", retry).apply()
         retryCount = 0
         startSession(address, auth, lowLatency, retry)
+    }
+    private fun cancelVerification() {
+        val socket = verificationSocket
+        verificationSocket = null
+        try { socket?.close() } catch (_: Exception) {}
+        verificationDialog?.dismiss()
+        verificationDialog = null
+    }
+    private fun verifyPc(address: String, token: String, remember: Boolean, caps: PanelCaps?, lowLatency: Boolean, retry: Boolean) {
+        hideKeyboard()
+        val socket = Socket()
+        verificationSocket = socket
+        status.text = "PC 인증 지문을 확인 중… (연결 코드는 아직 전송하지 않음)"
+        thread(name = "DisplaySC-verification", isDaemon = true) {
+            val result = runCatching {
+                socket.use {
+                    it.soTimeout = 5000
+                    it.connect(InetSocketAddress(address, 47800), 5000)
+                    SecureConnection.preview(it, address)
+                }
+            }
+            runOnUiThread {
+                if (verificationSocket !== socket) return@runOnUiThread
+                verificationSocket = null
+                if (isDestroyed || !foreground) return@runOnUiThread
+                val actual = result.getOrElse {
+                    status.text = "PC 지문 확인 실패: " + (it.message ?: "연결 오류") + "\nPC 서버와 연결 주소를 확인하세요."
+                    return@runOnUiThread
+                }
+                val shown = actual.take(16).chunked(4).joinToString("  ")
+                val dialog = android.app.AlertDialog.Builder(this)
+                    .setTitle("PC 인증 지문 확인")
+                    .setMessage("PC 관리 프로그램의 인증 지문 16자리를 모두 비교하세요.\n\n$shown\n\n주소: $address\n\n공백은 무시해도 됩니다. 실제 PC 화면과 일치할 때만 승인하세요.")
+                    .setNegativeButton("취소") { _, _ -> status.text = "PC 인증을 취소했습니다." }
+                    .setPositiveButton("일치함 · 연결") { _, _ ->
+                        // Pin the entire observed TLS certificate, not a discovery response.
+                        beginConnection(address, AuthConfig(token, actual, remember, null, caps), lowLatency, retry)
+                    }.create()
+                verificationDialog = dialog
+                dialog.setOnDismissListener {
+                    if (verificationDialog === dialog) verificationDialog = null
+                    if (active == null && foreground) status.text = "PC 인증 확인이 종료되었습니다. 다시 연결할 수 있습니다."
+                }
+                dialog.show()
+            }
+        }
     }
     private fun startSession(address: String, auth: AuthConfig, lowLatency: Boolean, retry: Boolean) {
         val session = Session(); active = session
@@ -413,7 +472,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 try { PairingStore.save(prefs, paired) } catch (_: Exception) {
                     android.util.Log.w("DisplaySC", "신뢰 PC 저장 실패; 현재 세션만 사용")
                 }
-                runOnUiThread { if (active === s && !isDestroyed) code.setText("") }
+                runOnUiThread { if (active === s && !isDestroyed) { code.setText(""); pin.setText(paired.fingerprint.take(16)) } }
             }
             s.authSent = true
             tls.soTimeout = 45000
@@ -656,7 +715,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }.toMap()
     }
     override fun onResume() { super.onResume(); foreground = true }
-    override fun onPause() { foreground = false; stop("앱이 백그라운드로 전환되었습니다."); super.onPause() }
+    override fun onPause() { foreground = false; cancelVerification(); stop("앱이 백그라운드로 전환되었습니다."); super.onPause() }
     override fun onDestroy() {
         foreground = false
         retryTask?.let { root.removeCallbacks(it) }; retryTask = null

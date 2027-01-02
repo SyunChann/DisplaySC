@@ -54,9 +54,21 @@ internal object PairingStore {
 internal object SecureConnection {
     fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02X".format(it.toInt() and 255) }
     fun open(socket: Socket, address: String, auth: AuthConfig): Pair<SSLSocket, String> {
-        // A manually compared 16-hex SHA-256 prefix bootstraps trust. On saved pairing,
-        // require the ENTIRE 256-bit certificate fingerprint. Discovery is not trusted.
         val expected = auth.paired?.fingerprint ?: auth.pin
+        require(expected.matches(Regex("(?:[A-F0-9]{16}|[A-F0-9]{64})"))) { "PC 인증 지문 확인 필요" }
+        return handshake(socket, address, expected)
+    }
+    // Preview is deliberately unauthenticated and NEVER sends a code or a saved token.
+    // The caller must obtain explicit out-of-band confirmation before a second,
+    // fully pinned TLS connection sends authentication credentials.
+    fun preview(socket: Socket, address: String): String {
+        val (tls, actual) = handshake(socket, address, null)
+        tls.use {
+            try { it.outputStream.write('I'.code); it.outputStream.flush(); it.inputStream.read() } catch (_: java.io.IOException) {}
+        }
+        return actual
+    }
+    private fun handshake(socket: Socket, address: String, expected: String?): Pair<SSLSocket, String> {
         var actual = ""
         val manager = object : X509TrustManager {
             override fun getAcceptedIssuers() = emptyArray<X509Certificate>()
@@ -67,7 +79,7 @@ internal object SecureConnection {
                 val cert = chain?.firstOrNull() ?: throw java.security.cert.CertificateException("인증서 없음")
                 cert.checkValidity()
                 actual = hex(MessageDigest.getInstance("SHA-256").digest(cert.encoded))
-                if (expected.length !in listOf(16,64) || !actual.startsWith(expected))
+                if (expected != null && !actual.startsWith(expected))
                     throw java.security.cert.CertificateException("PC 인증 지문 불일치. PC 화면의 지문을 확인하세요.")
             }
         }
@@ -79,6 +91,8 @@ internal object SecureConnection {
         catch (e: Exception) { try { tls.close() } catch (_: Exception) {}; throw e }
     }
     fun authenticate(tls: SSLSocket, actual: String, auth: AuthConfig): Pairing? {
+        val expected = auth.paired?.fingerprint ?: auth.pin
+        require(expected.matches(Regex("(?:[A-F0-9]{16}|[A-F0-9]{64})")) && actual.startsWith(expected)) { "확인되지 않은 PC에 인증 정보를 전송할 수 없습니다." }
         val out = tls.outputStream
         val saved = auth.paired
         val mode = if (saved != null) 'R' else if (auth.remember) 'P' else 'T'
