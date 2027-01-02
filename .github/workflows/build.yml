@@ -29,7 +29,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "SDK installation failed" }
       - name: Build PC and APK
         shell: pwsh
-        run: .\build.ps1 -Android
+        run: .\build.ps1 -Android -AndroidRelease
       - uses: actions/upload-artifact@v4
         with:
           name: DisplaySC
@@ -51,6 +51,39 @@ jobs:
         with:
           name: DisplaySC
           path: release-dist
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android signing tools
+        shell: bash
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0"
+      - name: Sign and verify official Android APK
+        env:
+          DISPLAYSC_ANDROID_KEYSTORE_B64: ${{ secrets.DISPLAYSC_ANDROID_KEYSTORE_B64 }}
+          DISPLAYSC_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.DISPLAYSC_ANDROID_KEYSTORE_PASSWORD }}
+          DISPLAYSC_ANDROID_CERT_SHA256: ${{ vars.DISPLAYSC_ANDROID_CERT_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$DISPLAYSC_ANDROID_KEYSTORE_B64" && -n "$DISPLAYSC_ANDROID_KEYSTORE_PASSWORD" && "$DISPLAYSC_ANDROID_CERT_SHA256" =~ ^[A-Fa-f0-9]{64}$ ]] || { echo "::error::Configure permanent Android signing before release; no debug fallback."; exit 1; }
+          tools="$ANDROID_HOME/build-tools/34.0.0"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          umask 077
+          printf '%s' "$DISPLAYSC_ANDROID_KEYSTORE_B64" | base64 --decode > "$tmp/displaysc.p12"
+          unset DISPLAYSC_ANDROID_KEYSTORE_B64
+          mkdir -p release-assets
+          "$tools/zipalign" -f 4 release-dist/android/DisplaySC-release-unsigned.apk "$tmp/aligned.apk"
+          "$tools/apksigner" sign --ks "$tmp/displaysc.p12" --ks-type PKCS12 --ks-key-alias displaysc --ks-pass env:DISPLAYSC_ANDROID_KEYSTORE_PASSWORD --key-pass env:DISPLAYSC_ANDROID_KEYSTORE_PASSWORD --out release-assets/DisplaySC-Android.apk "$tmp/aligned.apk"
+          unset DISPLAYSC_ANDROID_KEYSTORE_PASSWORD
+          report="$("$tools/apksigner" verify --verbose --print-certs release-assets/DisplaySC-Android.apk)"
+          printf '%s\n' "$report"
+          mapfile -t digests < <(printf '%s\n' "$report" | sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([A-Fa-f0-9]{64})$/\1/p')
+          [[ "${#digests[@]}" -eq 1 && "${digests[0],,}" == "${DISPLAYSC_ANDROID_CERT_SHA256,,}" ]] || { echo "::error::Unexpected APK signing certificate"; exit 1; }
+          printf '%s\n' "${digests[0],,}" > release-assets/ANDROID-SIGNER-SHA256.txt
+          "$tools/zipalign" -c 4 release-assets/DisplaySC-Android.apk
       - name: Publish verified build artifacts
         env:
           GH_TOKEN: ${{ github.token }}
@@ -64,8 +97,7 @@ jobs:
           [[ "$COMMIT_MESSAGE" == "Release $tag "* || "$COMMIT_MESSAGE" == "Release $tag" ]]
           mkdir -p release-assets
           cp release-dist/installer/DisplaySC-Setup-x64.exe release-assets/
-          cp release-dist/android/DisplaySC-debug.apk release-assets/DisplaySC-Android.apk
-          (cd release-assets && sha256sum DisplaySC-Setup-x64.exe DisplaySC-Android.apk > SHA256SUMS.txt)
+          (cd release-assets && sha256sum DisplaySC-Setup-x64.exe DisplaySC-Android.apk ANDROID-SIGNER-SHA256.txt > SHA256SUMS.txt)
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $tag already exists; no assets will be overwritten."
             exit 1

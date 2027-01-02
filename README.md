@@ -281,6 +281,12 @@ Start-Process ".\dist\pc\TabletDisplay.exe" -Verb RunAs
 
 기존 클론은 `git pull --ff-only` 후 다시 빌드하면 됩니다. Android Studio에서 `android/` 프로젝트를 열어 APK만 빌드할 수도 있습니다. Linux 교차 빌드 스크립트는 `./build.sh --android`입니다.
 
+### Android 정식 배포 서명 (전환 준비)
+
+일반 개발 빌드는 디버그 APK를 유지합니다. 공식 릴리스는 서명하지 않은 release APK를 별도 배포 작업에서 영구 PKCS12 키로 서명하고 `apksigner`로 인증서 지문을 검증합니다. 키 또는 지문 설정이 없거나 일치하지 않으면 배포가 중단되며 디버그 APK로 대체하지 않습니다. 기존 디버그 설치본은 최초 정식 서명 APK 설치 시 한 번 제거해야 합니다. 이후 같은 패키지 ID와 인증서를 유지하면 업데이트 설치가 가능합니다.
+
+저장소 소유자는 [서명 키 등록 가이드](docs/ANDROID_SIGNING.md)에 따라 로컬 PC에서 한 번 설정하세요. 키와 비밀번호를 소스·채팅·로그에 올리지 마세요.
+
 ### 설치 프로그램 및 배포
 
 - 설치 프로그램: Inno Setup, Windows 11 x64, .NET 8 self-contained.

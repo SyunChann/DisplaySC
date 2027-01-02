@@ -1,6 +1,7 @@
-param([switch]$Android, [switch]$TestGpu, [switch]$Installer)
+param([switch]$Android, [switch]$TestGpu, [switch]$Installer, [switch]$AndroidRelease)
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
+if ($AndroidRelease -and -not $Android) { throw '-AndroidRelease requires -Android' }
 dotnet publish windows/TabletDisplay.Manager -c Release -r win-x64 --self-contained false -o dist/pc
 if ($LASTEXITCODE -ne 0) { throw "Manager build failed" }
 dotnet publish windows/TabletDisplay.Server -c Release -r win-x64 --self-contained false -o dist/pc/server
@@ -29,6 +30,12 @@ if ($Android) {
         if ($LASTEXITCODE -ne 0) { throw "Android build failed" }
         New-Item -Force -ItemType Directory ../dist/android | Out-Null
         Copy-Item app/build/outputs/apk/debug/app-debug.apk ../dist/android/DisplaySC-debug.apk -Force
+        if ($AndroidRelease) {
+            if (Test-Path .\gradlew.bat) { & .\gradlew.bat assembleRelease }
+            else { & gradle assembleRelease }
+            if ($LASTEXITCODE -ne 0) { throw 'Unsigned Android release build failed' }
+            Copy-Item app/build/outputs/apk/release/app-release-unsigned.apk ../dist/android/DisplaySC-release-unsigned.apk -Force
+        }
     } finally { Pop-Location }
 }
 if ($Installer -or $env:GITHUB_ACTIONS -eq 'true') {

@@ -5,3 +5,11 @@ dist/
 build/
 local.properties
 *.user
+
+# Never commit Android signing material.
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
+*.keystore.b64
