@@ -68,6 +68,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         @Volatile var stopped = false
         @Volatile var stopReason: String? = null
         @Volatile var authSent = false
+        val controlLock = Any()
+        @Volatile var explicitStop = false
         @Volatile var tls: javax.net.ssl.SSLSocket? = null
         fun close() { stopped = true; try { socket.close() } catch (_: Exception) {}; try { tls?.close() } catch (_: Exception) {} }
     }
@@ -382,6 +384,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         // Explicit stop must win even if the network worker already closed its socket.
         if (session.stopReason != null) return
         session.stopReason = message
+        session.explicitStop = true
         videoCover.visibility = View.VISIBLE
         stats.text = message
         if (session.authSent && !session.stopped) {
@@ -389,7 +392,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             thread(name = "DisplaySC-stop", isDaemon = true) {
                 try {
                     val output = session.tls?.outputStream ?: throw java.io.IOException("TLS 종료됨")
-                    output.write('D'.code); output.flush()
+                    synchronized(session.controlLock) { output.write('D'.code); output.flush() }
                     Thread.sleep(100)
                 } catch (_: Exception) {} finally { session.close() }
             }
@@ -455,10 +458,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         var playbackStartedNs = 0L
         var reader: Thread? = null
         var renderThread: HandlerThread? = null
+        var clockThread: Thread? = null
         val queue = ArrayBlockingQueue<Packet>(4)
         val received = AtomicLong(); val bytes = AtomicLong()
         val readerError = java.util.concurrent.atomic.AtomicReference<String?>(null)
         try {
+            if (lowLatency) try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) } catch (_: Exception) {}
             s.socket.tcpNoDelay = true
             s.socket.keepAlive = true
             s.socket.connect(InetSocketAddress(address, 47800), 5000)
@@ -480,20 +485,42 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             val header = ByteArray(24); input.readFully(header)
             val h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
             require(String(header, 0, 4, Charsets.US_ASCII) == "TDSP") { "잘못된 서버" }
-            h.position(4); require(h.short.toInt() == 2 && h.short.toInt() == 1) { "서버/앱 버전 불일치" }
+            val timingEnabled = SecureConnection.timingEnabled(tls)
+            h.position(4); require(h.short.toInt() == (if (timingEnabled) 3 else 2) && h.short.toInt() == 1) { "서버/앱 버전 불일치" }
             val width = h.int; val height = h.int; val fps = h.int; val bitrate = h.int
             require(width in 2..3840 && height in 2..2160 && width % 2 == 0 && height % 2 == 0 && fps in 1..144 && bitrate in 1_000_000..200_000_000)
+            val clock = if (timingEnabled) ClockSync(input.run { val origin = ByteArray(8); readFully(origin); ByteBuffer.wrap(origin).order(ByteOrder.LITTLE_ENDIAN).long }) else null
             authenticated = true
             tls.soTimeout = 0
             stage = "첫 영상 수신"
             runOnUiThread { if (active === s && !s.stopped && s.stopReason == null) setMode(width, height, fps) }
+            if (clock != null) clockThread = thread(name = "DisplaySC-clock", isDaemon = true) {
+                try {
+                    var initial = 0
+                    while (!s.stopped && !s.explicitStop) {
+                        synchronized(s.controlLock) {
+                            if (!s.stopped && !s.explicitStop) {
+                                val request = clock.request()
+                                tls.outputStream.write(request); tls.outputStream.flush()
+                            }
+                        }
+                        Thread.sleep(if (initial++ < 4) 1000L else 5000L)
+                    }
+                } catch (_: Exception) { /* existing video/control path detects disconnects */ }
+            }
             reader = thread(name = "DisplaySC-network") {
                 try {
                     val frameHeader = ByteArray(13)
                     while (!s.stopped) {
                         input.readFully(frameHeader)
                         val f = ByteBuffer.wrap(frameHeader).order(ByteOrder.LITTLE_ENDIAN)
-                        val length = f.int; val pts = f.long; val key = f.get().toInt() != 0
+                        val length = f.int; val pts = f.long; val flags = f.get().toInt() and 255
+                        if (clock != null && length == 0 && flags == 2) {
+                            val reply = ByteArray(24); input.readFully(reply)
+                            clock.accept(reply, System.nanoTime() / 1000)
+                            continue
+                        }
+                        val key = flags != 0
                         require(length in 1..8_000_000 && pts >= 0) { "프레임 형식 오류" }
                         val data = ByteArray(length); input.readFully(data)
                         received.incrementAndGet(); bytes.addAndGet(13L + length)
@@ -538,7 +565,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             var surfaceNs = 0L
             var surfaceSubmitNs = 0L
             var surfaceMaxNs = 0L
-            val callbackThread = HandlerThread("DisplaySC-render-stats").apply { start() }
+            var endToEndUs = 0L; var endToEndSamples = 0L; var endToEndMaxUs = 0L
+            val callbackThread = HandlerThread("DisplaySC-render-stats", if (lowLatency) android.os.Process.THREAD_PRIORITY_DISPLAY else android.os.Process.THREAD_PRIORITY_DEFAULT).apply { start() }
             renderThread = callbackThread
             decoder.configure(format, surfaceView.holder.surface, null, 0)
             decoder.setOnFrameRenderedListener({ _, pts, nanoTime ->
@@ -554,6 +582,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                         surfaceSubmitNs += nanoTime - timing.submitted
                         surfaceMaxNs = maxOf(surfaceMaxNs, total)
                         surfaceSamples++
+                        clock?.estimate(pts, nanoTime / 1000)?.let { age ->
+                            endToEndUs += age; endToEndSamples++; endToEndMaxUs = maxOf(endToEndMaxUs, age)
+                        }
                     }
                 }
             }, Handler(callbackThread.looper))
@@ -569,6 +600,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             var inputNs = 0L; var inputSamples = 0L; var outputNs = 0L; var outputSamples = 0L
             var lastSurfaceNs = 0L; var lastSurfaceSamples = 0L; var lastSurfaceSubmitNs = 0L
             var peakQueue = 0
+            var captureReceiveUs = 0L; var captureReceiveSamples = 0L
             fun present(index: Int, pts: Long, arrival: Long?) {
                 if (arrival != null) waitingForSurface[pts] = SurfaceTiming(arrival, System.nanoTime())
                 // Use the tablet's monotonic clock, not the sender-relative PTS, for SurfaceView VSYNC.
@@ -624,6 +656,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                         receivedAt[packet.pts] = InputTiming(packet.receivedNs, submitted)
                         inputNs += (submitted - packet.receivedNs).coerceAtLeast(0)
                         inputSamples++
+                        clock?.estimate(packet.pts, packet.receivedNs / 1000)?.let { age -> captureReceiveUs += age; captureReceiveSamples++ }
                         decoder.queueInputBuffer(index, 0, packet.data.size, packet.pts, 0)
                         pending = null
                     }
@@ -633,11 +666,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 if (sec >= 1.0) {
                     val r = received.get(); val b = bytes.get()
                     val sr = surfaceFrames.get()
-                    val (ss, sn, submitTotal, maxTotal) = synchronized(surfaceLock) {
-                        val sample = listOf(surfaceSamples, surfaceNs, surfaceSubmitNs, surfaceMaxNs)
-                        surfaceMaxNs = 0L
+                    val snapshot = synchronized(surfaceLock) {
+                        val sample = longArrayOf(surfaceSamples, surfaceNs, surfaceSubmitNs, surfaceMaxNs, endToEndUs, endToEndSamples, endToEndMaxUs)
+                        surfaceMaxNs = 0L; endToEndUs = 0L; endToEndSamples = 0L; endToEndMaxUs = 0L
                         sample
                     }
+                    val ss = snapshot[0]; val sn = snapshot[1]; val submitTotal = snapshot[2]; val maxTotal = snapshot[3]
+                    val capReceive = if (captureReceiveSamples > 0) "%.1fms".format(captureReceiveUs / 1000.0 / captureReceiveSamples) else "--"
+                    val endToEnd = if (snapshot[5] > 0) "%.1f / %.1fms".format(snapshot[4] / 1000.0 / snapshot[5], snapshot[6] / 1000.0) else "--"
+                    val timingLine = if (clock == null) "종단 간 계측 미지원 (PC/앱 업데이트 필요)" else
+                        "캡처→수신 ~%s | 캡처→Surface ~%s\n동기화 RTT %s (추정, 평균/최대)".format(capReceive, endToEnd, clock.status())
                     val localSurface = if (ss > lastSurfaceSamples) "%.1fms".format((sn-lastSurfaceNs)/1e6/(ss-lastSurfaceSamples)) else "--"
                     val submitDelay = if (ss > lastSurfaceSamples) "%.1fms".format((submitTotal-lastSurfaceSubmitNs)/1e6/(ss-lastSurfaceSamples)) else "--"
                     val maxDelay = if (ss > lastSurfaceSamples) "%.1fms".format(maxTotal/1e6) else "--"
@@ -648,7 +686,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                         if (active === s && !s.stopped && s.stopReason == null) {
                             @Suppress("DEPRECATION")
                             val hz = windowManager.defaultDisplay.refreshRate
-                            stats.text = line + "\n패널 %.1fHz | %s".format(hz, decoderName)
+                            stats.text = line + "\n" + timingLine + "\n패널 %.1fHz | %s".format(hz, decoderName)
                         }
                     }
                     // Bound metrics only; never evict actual queued frames.
@@ -657,6 +695,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     last = now; lastReceived = r; lastBytes = b; lastDecoded = decoded; lastPresented = presented
                     lastSurface = sr; lastDropped = dropped; lastSurfaceNs = sn; lastSurfaceSamples = ss; lastSurfaceSubmitNs = submitTotal
                     inputNs = 0; inputSamples = 0; outputNs = 0; outputSamples = 0; peakQueue = 0
+                    captureReceiveUs = 0; captureReceiveSamples = 0
                 }
             }
             failure = readerError.get() ?: failure
@@ -672,6 +711,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         finally {
             s.close()
+            clockThread?.interrupt()
+            try { clockThread?.join(500) } catch (_: Exception) {}
             reader?.interrupt()
             try { reader?.join(500) } catch (_: Exception) {}
             try { codec?.stop() } catch (_: Exception) {}

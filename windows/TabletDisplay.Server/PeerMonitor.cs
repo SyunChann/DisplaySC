@@ -24,22 +24,40 @@ internal sealed class PeerMonitor
         _ => "전송 종료"
     };
     public Task Completion { get; }
+    public bool TimingEnabled { get; }
+    private ClockProbe? _probe;
+    public ClockProbe? TakeClockProbe() => Interlocked.Exchange(ref _probe, null);
 
     public PeerMonitor(TcpClient client, CancellationTokenSource session)
     {
         Completion = WatchAsync(client.GetStream(), session);
     }
 
-    public PeerMonitor(Stream stream, CancellationTokenSource session) { Completion = WatchAsync(stream, session); }
+    public PeerMonitor(Stream stream, CancellationTokenSource session, bool timingEnabled = false)
+    {
+        TimingEnabled = timingEnabled;
+        Completion = WatchAsync(stream, session);
+    }
 
     private async Task WatchAsync(Stream stream, CancellationTokenSource session)
     {
         try
         {
             var data = new byte[1];
-            int count = await stream.ReadAsync(data, session.Token);
-            if (session.IsCancellationRequested) return;
-            Volatile.Write(ref _reason, count == 0 ? 1 : data[0] == (byte)'D' ? 2 : 3);
+            while (!session.IsCancellationRequested)
+            {
+                int count = await stream.ReadAsync(data, session.Token);
+                if (session.IsCancellationRequested) return;
+                if (TimingEnabled && count == 1 && data[0] == (byte)'C')
+                {
+                    var timestamp = new byte[8];
+                    await stream.ReadExactlyAsync(timestamp, session.Token);
+                    Interlocked.Exchange(ref _probe, new ClockProbe(BitConverter.ToInt64(timestamp), ClockTelemetry.NowUs()));
+                    continue;
+                }
+                Volatile.Write(ref _reason, count == 0 ? 1 : data[0] == (byte)'D' ? 2 : 3);
+                break;
+            }
         }
         catch (Exception) when (session.IsCancellationRequested) { return; }
         catch (Exception ex)
@@ -80,6 +98,20 @@ internal sealed class PeerMonitor
         await VerifyAsync('D', false, false);
         await VerifyAsync(-1, true, true);
         await VerifyAsync('X', false, false);
+        await VerifyAsync('C', false, false); // timing not negotiated
+        using (var session = new CancellationTokenSource())
+        {
+            var control = new byte[10]; control[0] = (byte)'C';
+            BitConverter.TryWriteBytes(control.AsSpan(1), 12345L);
+            control[9] = (byte)'D';
+            using var stream = new MemoryStream(control);
+            var monitor = new PeerMonitor(stream, session, timingEnabled: true);
+            await monitor.Completion;
+            var probe = monitor.TakeClockProbe();
+            if (probe?.ClientSentUs != 12345L || monitor.TakeClockProbe() != null ||
+                !monitor.Ended || monitor.AllowsGrace || monitor.EndedUnexpectedly)
+                throw new InvalidOperationException("Clock probe / manual stop control test failed");
+        }
         if (!ReconnectGracePolicy.ShouldHold(true, true, true, true, false) ||
             ReconnectGracePolicy.ShouldHold(false, true, true, true, false) ||
             ReconnectGracePolicy.ShouldHold(true, false, true, true, false) ||

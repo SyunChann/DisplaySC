@@ -103,6 +103,7 @@ internal static partial class Program
         ServerLog.Info($"TabletDisplay.Server 시작 (인자: {string.Join(' ', args)}), 로그: {ServerLog.FilePath}");
         try
         {
+            if (args.Length == 1 && args[0] == "--test-clock") { ClockTelemetry.SelfTest(); return 0; }
             if (args.Length == 1 && args[0] == "--test-latency") { PipelineLatency.SelfTest(); return 0; }
             if (args.Length == 1 && args[0] == "--test-gpu") { GpuNv12Converter.SelfTest(); return 0; }
             if (args.Length == 1 && args[0] == "--test-window-layout") { WindowPlacementSnapshot.SelfTest(); return 0; }
@@ -297,7 +298,8 @@ internal static partial class Program
                         }
                     }
                     authenticated = true;
-                    peer = new PeerMonitor(secure!, session);
+                    peer = new PeerMonitor(secure!, session, secure!.NegotiatedApplicationProtocol == SecurePairing.TimingProtocol);
+                    ServerLog.Info(peer.TimingEnabled ? "종단 간 지연 계측: 협상 완료" : "종단 간 지연 계측: 미지원 (기존 프로토콜)");
                     if (auto != null)
                     {
                         var requestedCaps = opt.TabletAutoMode ? caps : null;
@@ -338,9 +340,9 @@ internal static partial class Program
                     if (sessionOpt.Serial)
                     {
                         if (sessionOpt.AdaptiveBitrate) ServerLog.Info("직렬 경로: 고정 비트레이트 사용");
-                        await StreamToClientAsync(secure!, display, outW, outH, sessionOpt, session.Token);
+                        await StreamToClientAsync(secure!, display, outW, outH, sessionOpt, session.Token, peer);
                     }
-                    else await StreamPipelinedAsync(secure!, display, outW, outH, sessionOpt, session.Token);
+                    else await StreamPipelinedAsync(secure!, display, outW, outH, sessionOpt, session.Token, peer);
                     transportFailure = peer.EndedUnexpectedly;
                     ServerLog.Info("세션 종료: " + peer.Description);
                 }
@@ -415,7 +417,7 @@ internal static partial class Program
         return list;
     }
 
-    private static async Task StreamToClientAsync(Stream stream, DisplayInfo display, int outW, int outH, Options opt, CancellationToken ct)
+    private static async Task StreamToClientAsync(Stream stream, DisplayInfo display, int outW, int outH, Options opt, CancellationToken ct, PeerMonitor peer)
     {
         ServerLog.Info($"세션 시작: 캡처 {display.Describe()} -> {outW}x{outH} @{opt.Fps}fps");
         using var capture = new RecoveringCapture(display, opt.Conversion, ct);
@@ -424,19 +426,20 @@ internal static partial class Program
         ServerLog.Info($"인코더: {encoder.Description}");
 
         // 핸드셰이크 헤더 (docs/PROTOCOL.md)
-        var header = new byte[24];
+        long startTick = Stopwatch.GetTimestamp();
+        var header = new byte[peer.TimingEnabled ? 32 : 24];
         "TDSP"u8.CopyTo(header);
-        BitConverter.TryWriteBytes(header.AsSpan(4), (ushort)2);       // 버전
+        BitConverter.TryWriteBytes(header.AsSpan(4), (ushort)(peer.TimingEnabled ? 3 : 2));       // 버전
         BitConverter.TryWriteBytes(header.AsSpan(6), (ushort)1);       // 코덱 1=H.264
         BitConverter.TryWriteBytes(header.AsSpan(8), outW);
         BitConverter.TryWriteBytes(header.AsSpan(12), outH);
         BitConverter.TryWriteBytes(header.AsSpan(16), opt.Fps);
         BitConverter.TryWriteBytes(header.AsSpan(20), opt.BitrateMbps * 1_000_000);
+        if (peer.TimingEnabled) BitConverter.TryWriteBytes(header.AsSpan(24), ClockTelemetry.TicksToUs(startTick));
         await WritePacketAsync(stream, header, ReadOnlyMemory<byte>.Empty, ct);
 
         long frameIntervalTicks = Stopwatch.Frequency / opt.Fps;
         long nextTick = Stopwatch.GetTimestamp();
-        long startTick = nextTick;
         long frameIndex = 0;
         var stats = new Stats();
         var nv12 = new byte[checked(outW * outH * 3 / 2)];
@@ -464,6 +467,7 @@ internal static partial class Program
                     throw new InvalidOperationException("가상 확장 화면이 사라졌습니다.");
                 lastTopologyCheck = Stopwatch.GetTimestamp();
             }
+            await SendClockProbeAsync(stream, peer, ct);
             // 목표 fps 페이싱 (실측 fps는 통계로 표시, 보장 아님)
             long now = Stopwatch.GetTimestamp();
             if (now < nextTick)
@@ -488,7 +492,7 @@ internal static partial class Program
             stats.ConvertMsTotal += capture.LastConversionMs;
 
             var encSw = Stopwatch.StartNew();
-            long ptsUs = (Stopwatch.GetTimestamp() - startTick) * 1_000_000 / Stopwatch.Frequency;
+            long ptsUs = ClockTelemetry.TicksToUs(capture.LastAcquiredTick - startTick);
             var packets = encoder.Encode(nv12, ptsUs, opt.Fps);
             encSw.Stop();
             stats.EncodeMsTotal += encSw.Elapsed.TotalMilliseconds;
@@ -594,6 +598,8 @@ internal sealed class DesktopCapture : IDisposable
     public DesktopCapture(DisplayInfo display, ConversionMode conversion = ConversionMode.Cpu)
     {
         _conversion = conversion;
+        try { ServerLog.Info($"캡처 GPU: {display.Adapter.Description1.Description} (vendor=0x{display.Adapter.Description1.VendorId:X4})"); }
+        catch (Exception ex) { ServerLog.Info("캡처 GPU 정보 확인 불가: " + ex.Message); }
         var hr = D3D11.D3D11CreateDevice(display.Adapter, DriverType.Unknown,
             DeviceCreationFlags.BgraSupport, new[] { FeatureLevel.Level_11_0 },
             out _device, out _context);

@@ -7,6 +7,7 @@ using System.Text;
 
 internal sealed class SecurePairing : IDisposable
 {
+    internal static readonly SslApplicationProtocol TimingProtocol = new("displaysc-timing-v1");
     private const string Subject = "CN=DisplaySC Local TLS";
     private readonly X509Certificate2 cert;
     private readonly string tokenPath;
@@ -39,7 +40,8 @@ internal sealed class SecurePairing : IDisposable
         {
             await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions {
                 ServerCertificate = cert, EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                ClientCertificateRequired = false, CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+                ClientCertificateRequired = false, CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                ApplicationProtocols = new List<SslApplicationProtocol> { TimingProtocol }
             }, ct);
             return ssl;
         }
@@ -105,7 +107,7 @@ internal sealed class SecurePairing : IDisposable
         using var pairing = new SecurePairing(subject, path);
         try
         {
-            async Task<byte[]?> Attempt(byte kind, byte[] value, bool expected)
+            async Task<byte[]?> Attempt(byte kind, byte[] value, bool expected, bool timing = false)
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
                 var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
@@ -120,13 +122,15 @@ internal sealed class SecurePairing : IDisposable
                     var serverAuth = Task.Run(async () => {
                         try {
                             using var server = await pairing.OpenAsync(accepted.GetStream(), timeout.Token);
+                            if ((server.NegotiatedApplicationProtocol == TimingProtocol) != timing) throw new InvalidOperationException("ALPN negotiation test failed");
                             return await pairing.AuthenticateAsync(server, "123456", timeout.Token, caps => receivedCaps = caps, () => preview = true);
                         } catch (Exception ex) { ServerLog.Exception("TLS self-test server", ex); throw; }
                     });
                     using var tls = new SslStream(client.GetStream(), false, (_, remote, _, _) =>
                         remote != null && Convert.ToHexString(remote.GetCertHash(HashAlgorithmName.SHA256)) == pairing.Fingerprint);
                     await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions {
-                        TargetHost = "DisplaySC test", EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
+                        TargetHost = "DisplaySC test", EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                        ApplicationProtocols = timing ? new List<SslApplicationProtocol> { TimingProtocol } : null
                     }, timeout.Token);
                     await tls.WriteAsync(new byte[] { kind }, timeout.Token);
                     await tls.WriteAsync(value, timeout.Token);
@@ -152,6 +156,7 @@ internal sealed class SecurePairing : IDisposable
             if (File.Exists(path)) throw new InvalidOperationException("Certificate preview must not create a token");
             await Attempt((byte)'T', "000000"u8.ToArray(), false);
             await Attempt((byte)'T', "123456"u8.ToArray(), true);
+            await Attempt((byte)'T', "123456"u8.ToArray(), true, timing: true);
             await Attempt((byte)'t', "123456"u8.ToArray(), true);
             if (File.Exists(path)) throw new InvalidOperationException("Temporary authentication persisted a key");
             var token = await Attempt((byte)'P', "123456"u8.ToArray(), true) ?? throw new InvalidOperationException("No pairing token");

@@ -52,6 +52,8 @@ internal object PairingStore {
     fun clear(prefs: SharedPreferences) { prefs.edit().remove("paired_pin").remove("paired_secret").apply() }
 }
 internal object SecureConnection {
+    private const val TIMING_PROTOCOL = "displaysc-timing-v1"
+    fun timingEnabled(tls: SSLSocket): Boolean = android.os.Build.VERSION.SDK_INT >= 29 && tls.applicationProtocol == TIMING_PROTOCOL
     fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02X".format(it.toInt() and 255) }
     fun open(socket: Socket, address: String, auth: AuthConfig): Pair<SSLSocket, String> {
         val expected = auth.paired?.fingerprint ?: auth.pin
@@ -87,7 +89,12 @@ internal object SecureConnection {
         context.init(null, arrayOf<TrustManager>(manager), SecureRandom())
         val tls = context.socketFactory.createSocket(socket, address, 47800, true) as SSLSocket
         tls.enabledProtocols = tls.supportedProtocols.filter { it == "TLSv1.2" || it == "TLSv1.3" }.toTypedArray()
-        try { tls.startHandshake(); check(actual.length == 64); return tls to actual }
+        try {
+            if (expected != null && android.os.Build.VERSION.SDK_INT >= 29) {
+                tls.sslParameters = tls.sslParameters.apply { applicationProtocols = arrayOf(TIMING_PROTOCOL) }
+            }
+            tls.startHandshake(); check(actual.length == 64); return tls to actual
+        }
         catch (e: Exception) { try { tls.close() } catch (_: Exception) {}; throw e }
     }
     fun authenticate(tls: SSLSocket, actual: String, auth: AuthConfig): Pairing? {

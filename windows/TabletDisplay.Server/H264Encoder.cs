@@ -54,6 +54,16 @@ internal sealed class H264Encoder : IDisposable
             _outputBufferSize = created.OutputBufferSize;
             _sequenceHeader = created.SequenceHeader;
             Description = created.Description;
+            // Read-only capability check for the next GPU-surface input path. Do not
+            // send SET_D3D_MANAGER until the capture adapter/surface lifetime is supported.
+            try
+            {
+                using var attrs = _transform.Attributes;
+                var attribute = new Guid("206b4fc8-fcf9-4c51-afe3-9764369e33a0"); // MF_SA_D3D11_AWARE
+                bool aware = attrs != null && attrs.GetUInt32(attribute, out uint value).Success && value != 0;
+                ServerLog.Info($"GPU 직접 입력 진단: D3D11 aware={aware}, 현재 CPU 메모리 NV12 입력");
+            }
+            catch (Exception ex) { ServerLog.Info("GPU 직접 입력 지원 확인 불가: " + ex.Message); }
             ServerLog.Info($"인코더 선택: {Description}, 출력 샘플 제공={_providesSamples}, " +
                            $"버퍼={_outputBufferSize}, SPS/PPS 헤더={(_sequenceHeader?.Length ?? 0)}바이트");
         }

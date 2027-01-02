@@ -46,9 +46,9 @@ internal static partial class Program
     [DllImport("winmm.dll")] private static extern uint timeEndPeriod(uint period);
 
     private static async Task StreamPipelinedAsync(Stream stream, DisplayInfo display,
-        int width, int height, Options opt, CancellationToken ct)
+        int width, int height, Options opt, CancellationToken ct, PeerMonitor peer)
     {
-        ServerLog.Info($"저지연 파이프라인: {width}x{height} @{opt.Fps}, 원본 최신 1장, TCP v2");
+        ServerLog.Info($"저지연 파이프라인: {width}x{height} @{opt.Fps}, 원본 최신 1장, TCP v{(peer.TimingEnabled ? 3 : 2)}");
         using var encoder = new H264Encoder(width, height, opt.Fps, opt.BitrateMbps * 1_000_000);
         ServerLog.Info($"인코더: {encoder.Description}");
         using var codecRate = opt.AdaptiveBitrate ? encoder.OpenAdaptiveBitrate() : null;
@@ -59,7 +59,7 @@ internal static partial class Program
         var mailbox = new RawMailbox(checked(width * height * 3 / 2));
         var captureStats = new CaptureCounters();
         long start = Stopwatch.GetTimestamp();
-        long PtsNow() => (Stopwatch.GetTimestamp() - start) * 1_000_000 / Stopwatch.Frequency;
+        long PtsNow() => ClockTelemetry.TicksToUs(Stopwatch.GetTimestamp() - start);
         bool timer = timeBeginPeriod(1) == 0;
         Task? producer = null;
         RawFrame? pending = null;
@@ -67,14 +67,15 @@ internal static partial class Program
 
         try
         {
-            var header = new byte[24];
+            var header = new byte[peer.TimingEnabled ? 32 : 24];
             "TDSP"u8.CopyTo(header);
-            BitConverter.TryWriteBytes(header.AsSpan(4), (ushort)2);
+            BitConverter.TryWriteBytes(header.AsSpan(4), (ushort)(peer.TimingEnabled ? 3 : 2));
             BitConverter.TryWriteBytes(header.AsSpan(6), (ushort)1);
             BitConverter.TryWriteBytes(header.AsSpan(8), width);
             BitConverter.TryWriteBytes(header.AsSpan(12), height);
             BitConverter.TryWriteBytes(header.AsSpan(16), opt.Fps);
             BitConverter.TryWriteBytes(header.AsSpan(20), opt.BitrateMbps * 1_000_000);
+            if (peer.TimingEnabled) BitConverter.TryWriteBytes(header.AsSpan(24), ClockTelemetry.TicksToUs(start));
             await WritePacketAsync(stream, header, ReadOnlyMemory<byte>.Empty, token);
 
             producer = Task.Factory.StartNew(() =>
@@ -105,7 +106,7 @@ internal static partial class Program
                     {
                         if (!capture.TryCaptureNv12(buffer, width, height, 8))
                             continue;
-                        long pts = (capture.LastAcquiredTick - start) * 1_000_000 / Stopwatch.Frequency;
+                        long pts = ClockTelemetry.TicksToUs(capture.LastAcquiredTick - start);
                         next = Math.Max(next + interval, capture.LastAcquiredTick);
                         Interlocked.Add(ref captureStats.AcquireUs, (long)(capture.LastAcquireMs * 1000));
                         Interlocked.Add(ref captureStats.ReadbackUs, (long)(capture.LastReadbackMs * 1000));
@@ -151,6 +152,7 @@ internal static partial class Program
             while (!token.IsCancellationRequested)
             {
                 if (producer.IsCompleted) { await producer; break; }
+                await SendClockProbeAsync(stream, peer, token);
                 var newest = mailbox.Take();
                 if (newest != null)
                 {
