@@ -316,6 +316,11 @@ public partial class MainWindow : Window
             if (s.Contains("전송 모드: ")) ActualModeText.Text = s[(s.IndexOf("전송 모드: ", StringComparison.Ordinal))..];
             if (s.Contains("적응 비트레이트: ")) TargetRateText.Text = s[(s.IndexOf("적응 비트레이트: ", StringComparison.Ordinal))..];
             if (s.Contains("고정 비트레이트 목표: ")) TargetRateText.Text = s[(s.IndexOf("고정 비트레이트 목표: ", StringComparison.Ordinal))..];
+            if (s.Contains("[성능/PC]"))
+            {
+                var start = s.IndexOf("[성능/PC]", StringComparison.Ordinal);
+                PipelineText.Text = s[(start + "[성능/PC]".Length)..].Trim();
+            }
             if (s.Contains("[실측"))
             {
                 var match = Performance.Match(s);
@@ -332,7 +337,7 @@ public partial class MainWindow : Window
         if (trayStop != null) trayStop.Enabled = server != null && label != "종료 중" && label != "준비 중";
         StatusDot.Fill = new SolidColorBrush((Color)ColorConverter.ConvertFromString(color));
     }
-    private void ClearMetrics() { FpsText.Text = MbpsText.Text = LatencyText.Text = "—"; ActualModeText.Text = "전송 모드: —"; TargetRateText.Text = "인코더 목표: —"; }
+    private void ClearMetrics() { FpsText.Text = MbpsText.Text = LatencyText.Text = "—"; PipelineText.Text = "인코더/전송 P95: —"; ActualModeText.Text = "전송 모드: —"; TargetRateText.Text = "인코더 목표: —"; }
     private void LockSettings(bool locked)
     {
         SettingsPanel.IsEnabled = !locked;

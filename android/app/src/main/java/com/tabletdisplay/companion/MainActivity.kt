@@ -468,13 +468,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             val decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             codec = decoder
             // Only decoded outputs are eligible for replacement; compressed H.264 is never discarded.
-            val receivedAt = LinkedHashMap<Long, Long>()
-            val waitingForSurface = ConcurrentHashMap<Long, Long>()
+            data class InputTiming(val arrival: Long, val submitted: Long)
+            data class SurfaceTiming(val arrival: Long, val submitted: Long)
+            val receivedAt = LinkedHashMap<Long, InputTiming>()
+            val waitingForSurface = ConcurrentHashMap<Long, SurfaceTiming>()
             val surfaceFrames = AtomicLong()
             val firstRender = java.util.concurrent.atomic.AtomicBoolean(false)
             val surfaceLock = Any()
             var surfaceSamples = 0L
             var surfaceNs = 0L
+            var surfaceSubmitNs = 0L
+            var surfaceMaxNs = 0L
             val callbackThread = HandlerThread("DisplaySC-render-stats").apply { start() }
             renderThread = callbackThread
             decoder.configure(format, surfaceView.holder.surface, null, 0)
@@ -483,9 +487,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 if (firstRender.compareAndSet(false, true)) runOnUiThread {
                     if (active === s && !s.stopped && s.stopReason == null) firstVideoShown()
                 }
-                val arrival = waitingForSurface.remove(pts)
-                if (arrival != null && nanoTime >= arrival) {
-                    synchronized(surfaceLock) { surfaceNs += nanoTime - arrival; surfaceSamples++ }
+                val timing = waitingForSurface.remove(pts)
+                if (timing != null && nanoTime >= timing.submitted && timing.submitted >= timing.arrival) {
+                    synchronized(surfaceLock) {
+                        val total = nanoTime - timing.arrival
+                        surfaceNs += total
+                        surfaceSubmitNs += nanoTime - timing.submitted
+                        surfaceMaxNs = maxOf(surfaceMaxNs, total)
+                        surfaceSamples++
+                    }
                 }
             }, Handler(callbackThread.looper))
             decoder.start()
@@ -498,10 +508,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             var lastDecoded = 0L; var lastPresented = 0L; var lastSurface = 0L; var lastDropped = 0L
             var lastReceived = 0L; var lastBytes = 0L; var last = System.nanoTime()
             var inputNs = 0L; var inputSamples = 0L; var outputNs = 0L; var outputSamples = 0L
-            var lastSurfaceNs = 0L; var lastSurfaceSamples = 0L
+            var lastSurfaceNs = 0L; var lastSurfaceSamples = 0L; var lastSurfaceSubmitNs = 0L
             var peakQueue = 0
             fun present(index: Int, pts: Long, arrival: Long?) {
-                if (arrival != null) waitingForSurface[pts] = arrival
+                if (arrival != null) waitingForSurface[pts] = SurfaceTiming(arrival, System.nanoTime())
                 // Use the tablet's monotonic clock, not the sender-relative PTS, for SurfaceView VSYNC.
                 if (lowLatency) decoder.releaseOutputBuffer(index, System.nanoTime())
                 else decoder.releaseOutputBuffer(index, true)
@@ -523,10 +533,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     val render = info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
                     if (!render) { decoder.releaseOutputBuffer(index, false); continue }
                     val pts = info.presentationTimeUs
-                    val arrival = receivedAt.remove(pts)
+                    val timing = receivedAt.remove(pts)
+                    val arrival = timing?.arrival
                     decoded++
-                    if (arrival != null) {
-                        outputNs += (System.nanoTime() - arrival).coerceAtLeast(0)
+                    if (timing != null) {
+                        outputNs += (System.nanoTime() - timing.submitted).coerceAtLeast(0)
                         outputSamples++
                     }
                     if (!lowLatency) { present(index, pts, arrival); continue }
@@ -550,8 +561,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                         val buffer = decoder.getInputBuffer(index) ?: error("디코더 입력 버퍼 없음")
                         buffer.clear(); require(buffer.remaining() >= packet.data.size) { "디코더 입력 용량 부족" }
                         buffer.put(packet.data)
-                        receivedAt[packet.pts] = packet.receivedNs
-                        inputNs += (System.nanoTime() - packet.receivedNs).coerceAtLeast(0)
+                        val submitted = System.nanoTime()
+                        receivedAt[packet.pts] = InputTiming(packet.receivedNs, submitted)
+                        inputNs += (submitted - packet.receivedNs).coerceAtLeast(0)
                         inputSamples++
                         decoder.queueInputBuffer(index, 0, packet.data.size, packet.pts, 0)
                         pending = null
@@ -561,11 +573,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 val now = System.nanoTime(); val sec = (now - last) / 1e9
                 if (sec >= 1.0) {
                     val r = received.get(); val b = bytes.get()
-                    val sr = surfaceFrames.get(); val (ss, sn) = synchronized(surfaceLock) { surfaceSamples to surfaceNs }
+                    val sr = surfaceFrames.get()
+                    val (ss, sn, submitTotal, maxTotal) = synchronized(surfaceLock) {
+                        val sample = listOf(surfaceSamples, surfaceNs, surfaceSubmitNs, surfaceMaxNs)
+                        surfaceMaxNs = 0L
+                        sample
+                    }
                     val localSurface = if (ss > lastSurfaceSamples) "%.1fms".format((sn-lastSurfaceNs)/1e6/(ss-lastSurfaceSamples)) else "--"
+                    val submitDelay = if (ss > lastSurfaceSamples) "%.1fms".format((submitTotal-lastSurfaceSubmitNs)/1e6/(ss-lastSurfaceSamples)) else "--"
+                    val maxDelay = if (ss > lastSurfaceSamples) "%.1fms".format(maxTotal/1e6) else "--"
                     val inputDelay = if (inputSamples > 0) "%.1fms".format(inputNs/1e6/inputSamples) else "--"
                     val outputDelay = if (outputSamples > 0) "%.1fms".format(outputNs/1e6/outputSamples) else "--"
-                    val line = "%dx%d @%d 목표 | 수신 %.1f / 디코드 %.1f / 제출 %.1f FPS\nSurface 콜백 %.1f FPS | %.1f Mbps | 대기 최대 %d | 출력 교체 %d\n수신→입력 %s / 디코드 %s / Surface %s".format(width, height, fps, (r-lastReceived)/sec, (decoded-lastDecoded)/sec, (presented-lastPresented)/sec, (sr-lastSurface)/sec, (b-lastBytes)*8/sec/1e6, peakQueue, dropped-lastDropped, inputDelay, outputDelay, localSurface)
+                    val line = "%dx%d @%d 목표 | 수신 %.1f / 디코드 %.1f / 제출 %.1f FPS\nSurface 콜백 %.1f FPS | %.1f Mbps | 대기 최대 %d | 출력 교체 %d\n수신→입력 %s / 입력→출력 %s / 제출→Surface %s\n수신→Surface 평균 %s / 최대 %s".format(width, height, fps, (r-lastReceived)/sec, (decoded-lastDecoded)/sec, (presented-lastPresented)/sec, (sr-lastSurface)/sec, (b-lastBytes)*8/sec/1e6, peakQueue, dropped-lastDropped, inputDelay, outputDelay, submitDelay, localSurface, maxDelay)
                     runOnUiThread {
                         if (active === s && !s.stopped && s.stopReason == null) {
                             @Suppress("DEPRECATION")
@@ -574,10 +593,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                         }
                     }
                     // Bound metrics only; never evict actual queued frames.
-                    receivedAt.entries.removeAll { now - it.value > 5_000_000_000L }
-                    waitingForSurface.entries.removeIf { now - it.value > 5_000_000_000L }
+                    receivedAt.entries.removeAll { now - it.value.arrival > 5_000_000_000L }
+                    waitingForSurface.entries.removeIf { now - it.value.arrival > 5_000_000_000L }
                     last = now; lastReceived = r; lastBytes = b; lastDecoded = decoded; lastPresented = presented
-                    lastSurface = sr; lastDropped = dropped; lastSurfaceNs = sn; lastSurfaceSamples = ss
+                    lastSurface = sr; lastDropped = dropped; lastSurfaceNs = sn; lastSurfaceSamples = ss; lastSurfaceSubmitNs = submitTotal
                     inputNs = 0; inputSamples = 0; outputNs = 0; outputSamples = 0; peakQueue = 0
                 }
             }

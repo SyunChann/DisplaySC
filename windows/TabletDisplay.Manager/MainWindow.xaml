@@ -146,6 +146,7 @@
                                 <TextBlock x:Name="LatencyText" Text="—" FontSize="22" FontWeight="SemiBold" ToolTip="저지연 모드에서만 측정"/>
                             </StackPanel>
                         </Grid>
+                        <TextBlock x:Name="PipelineText" Text="인코더/전송 P95: —" FontSize="11" Foreground="{DynamicResource Muted}" TextWrapping="Wrap" Margin="0,4,0,0" ToolTip="PC 구간별 지연. P95는 관측값의 95%가 이 시간 이하임을 뜻합니다."/>
                         <TextBlock x:Name="ActualModeText" Text="전송 모드: —" FontSize="11" Foreground="{DynamicResource Muted}" Margin="0,8,0,0"/>
                         <TextBlock x:Name="TargetRateText" Text="인코더 목표: —" FontSize="11" Foreground="{DynamicResource Muted}" TextWrapping="Wrap"/>
                         <Expander x:Name="LogExpander" Header="실행 로그" FontSize="12" Foreground="{DynamicResource Muted}" Margin="0,9,0,0">

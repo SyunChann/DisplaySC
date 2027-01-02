@@ -124,9 +124,13 @@ internal static partial class Program
             long lastReport = Stopwatch.GetTimestamp();
             long peakWriteUs = 0;
             var fh = new byte[13];
+            var latency = new PipelineLatency();
 
             async Task Send(List<(byte[] Data, bool KeyFrame, long PtsUs)> packets)
             {
+                // Observe the entire output batch before any socket write can delay subsequent samples.
+                long outputAt = PtsNow();
+                foreach (var packet in packets) latency.Output(packet.PtsUs, outputAt);
                 foreach (var (data, key, pts) in packets)
                 {
                     BitConverter.TryWriteBytes(fh.AsSpan(0), data.Length);
@@ -135,6 +139,7 @@ internal static partial class Program
                     long before = PtsNow();
                     await WritePacketAsync(stream, fh, data, token);
                     long writeUs = PtsNow() - before;
+                    latency.Written(pts, PtsNow(), writeUs);
                     sendUs += writeUs;
                     peakWriteUs = Math.Max(peakWriteUs, writeUs);
                     ageUs += Math.Max(0, PtsNow() - pts);
@@ -159,6 +164,7 @@ internal static partial class Program
                     var packets = encoder.TryEncodePipelined(pending.Buffer, pending.PtsUs, opt.Fps, out fed);
                     if (fed)
                     {
+                        latency.Submitted(pending.PtsUs, before);
                         submitUs += PtsNow() - before;
                         accepted++;
                         mailbox.Return(pending.Buffer);
@@ -179,6 +185,8 @@ internal static partial class Program
                     long drop = mailbox.Dropped;
                     long cn = Math.Max(1, cap - lastCap), sn = Math.Max(1, sent - lastSent), en = Math.Max(1, accepted - lastAccepted);
                     ServerLog.Info($"[실측/저지연] 캡처 {(cap-lastCap)/sec:F1}fps, 입력 {(accepted-lastAccepted)/sec:F1}fps, 전송 {(sent-lastSent)/sec:F1}fps, {(bytes-lastBytes)*8/sec/1e6:F1}Mbps, 원본 교체 {drop-lastDrop}장, 대기 {(acq-lastAcquire)/1000.0/cn:F2}ms, 읽기 {(read-lastReadback)/1000.0/cn:F2}ms, 변환 {(conv-lastConvert)/1000.0/cn:F2}ms, 입력 호출 {(submitUs-lastSubmit)/1000.0/en:F2}ms, 전송 호출 {(sendUs-lastSend)/1000.0/sn:F2}ms, 캡처~전송 호출 완료 {(ageUs-lastAge)/1000.0/sn:F2}ms");
+                    var metrics = latency.Report();
+                    ServerLog.Info($"[성능/PC] {metrics}");
                     if (adaptation != null && codecRate != null)
                     {
                         int? nextRate = adaptation.Observe(sent - lastSent, (bytes - lastBytes)*8/sec/1e6, (sendUs - lastSend)/1000.0/sn, peakWriteUs/1000.0, opt.Fps);

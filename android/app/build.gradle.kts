@@ -11,8 +11,8 @@ android {
         applicationId = "com.tabletdisplay.companion"
         minSdk = 26
         targetSdk = 34
-        versionCode = 9
-        versionName = "0.3.10"
+        versionCode = 10
+        versionName = "0.3.11"
     }
 
     buildTypes {
