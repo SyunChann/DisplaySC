@@ -48,7 +48,7 @@ Sunshine이나 Moonlight 같은 별도 스트리밍 프로그램은 필요하지
 
 ## 다운로드
 
-**현재 릴리스: [v0.3.9 — 가상 모니터 자동 정리 안정화](https://github.com/SyunChann/DisplaySC/releases/tag/v0.3.9)**
+**현재 릴리스: [v0.3.10 — Android 공식 영구 서명](https://github.com/SyunChann/DisplaySC/releases/tag/v0.3.10)**
 
 | 플랫폼 | 요구 사항 | 설치 파일 |
 | --- | --- | --- |
@@ -57,10 +57,10 @@ Sunshine이나 Moonlight 같은 별도 스트리밍 프로그램은 필요하지
 
 Windows 설치 프로그램에는 .NET 8 런타임이 포함되어 있습니다. 별도의 SDK, PowerShell 또는 소스 빌드는 필요하지 않습니다.
 
-[전체 릴리스](https://github.com/SyunChann/DisplaySC/releases) · [SHA256SUMS.txt](https://github.com/SyunChann/DisplaySC/releases/latest/download/SHA256SUMS.txt)
+[전체 릴리스](https://github.com/SyunChann/DisplaySC/releases) · [SHA256SUMS.txt](https://github.com/SyunChann/DisplaySC/releases/latest/download/SHA256SUMS.txt) · [Android 서명 인증서 SHA-256](https://github.com/SyunChann/DisplaySC/releases/latest/download/ANDROID-SIGNER-SHA256.txt)
 
 > [!IMPORTANT]
-> v0.3.7부터 TLS를 필수로 사용합니다. **v0.3.9는 PC 정리 안정화 업데이트입니다.** 기존 v0.3.8 Android와 연결 프로토콜이 같으므로 PC만 업데이트해도 됩니다. v0.3.7 Android를 v0.3.8 PC에 연결하면 패널 정보 없이 기존 고정 화면 모드를 사용합니다. Windows EXE는 코드 서명되지 않았고 APK는 디버그 서명입니다. 공식 Releases의 파일 및 SHA256 체크섬을 확인하세요. APK 서명이 달라 설치가 거부되면 기존 앱을 제거한 뒤 새 APK를 설치해야 하며 앱 설정과 등록 정보가 지워질 수 있습니다.
+> v0.3.7부터 TLS를 필수로 사용합니다. **v0.3.10 Android는 공식 영구 서명으로 전환합니다.** 이전 디버그 서명 앱은 최초 한 번 제거 후 다시 설치해야 하며 설정과 페어링 정보가 지워질 수 있습니다. 이후 공식 APK는 동일한 서명과 패키지 ID로 업데이트됩니다. Windows v0.3.9와 연결 프로토콜은 동일합니다. Windows EXE는 코드 서명되지 않았으며 공식 Releases의 파일, SHA256 체크섬 및 Android 인증서 지문을 확인하세요.
 
 ## 설치 및 연결
 
@@ -281,7 +281,7 @@ Start-Process ".\dist\pc\TabletDisplay.exe" -Verb RunAs
 
 기존 클론은 `git pull --ff-only` 후 다시 빌드하면 됩니다. Android Studio에서 `android/` 프로젝트를 열어 APK만 빌드할 수도 있습니다. Linux 교차 빌드 스크립트는 `./build.sh --android`입니다.
 
-### Android 정식 배포 서명 (전환 준비)
+### Android 정식 배포 서명 (v0.3.10)
 
 일반 개발 빌드는 디버그 APK를 유지합니다. 공식 릴리스는 서명하지 않은 release APK를 별도 배포 작업에서 영구 PKCS12 키로 서명하고 `apksigner`로 인증서 지문을 검증합니다. 키 또는 지문 설정이 없거나 일치하지 않으면 배포가 중단되며 디버그 APK로 대체하지 않습니다. 기존 디버그 설치본은 최초 정식 서명 APK 설치 시 한 번 제거해야 합니다. 이후 같은 패키지 ID와 인증서를 유지하면 업데이트 설치가 가능합니다.
 
@@ -367,7 +367,8 @@ Windows에서 `./build.ps1 -TestGpu`로 자동화 테스트를 실행합니다. 
 | 태블릿 기반 자동 해상도 설정 | 구현 (v0.3.8, 실기기 검증 필요) |
 | 동적 비트레이트 조절 | 실험 구현 (v0.3.8, 인코더 지원 필요) |
 | 가상 모니터 잔류 복구 | 구현 (v0.3.9, 실기기 검증 필요) |
-| PC 캡처부터 태블릿 실제 표시까지 지연 측정 | 예정 (v0.3.10) |
+| Android 공식 영구 서명 및 업데이트 체계 | 구현 (v0.3.10) |
+| PC 캡처부터 태블릿 실제 표시까지 지연 측정 | 예정 (v0.3.11) |
 | 추가 연결 안정화 및 성능 최적화 | 예정 |
 
 ### 제한 사항
@@ -376,6 +377,6 @@ Windows에서 `./build.ps1 -TestGpu`로 자동화 테스트를 실행합니다. 
 - 물리·주·복제 화면은 전송하지 않음. MTT 이외의 VDD는 호환 여부가 다를 수 있음.
 - 144FPS 실기기 전송, GPU 완전 직접 인코딩 경로, 실제 종단 간 화면 지연은 아직 검증되지 않음.
 - 오디오, 원격 터치/펜 입력, 인터넷 원격 접속, 서비스 자동 시작 미지원.
-- v0.3.9 Windows는 v0.3.8 Android와 호환됩니다. 영상 프레임은 TDSP v2를 유지하지만 평문 v2 서버/앱과는 호환되지 않음. 디버그 APK는 배포용 서명 빌드가 아님.
+- v0.3.10 Android는 v0.3.9 Windows와 호환됩니다. 영상 프레임은 TDSP v2를 유지하지만 평문 v2 서버/앱과는 호환되지 않음. 공식 릴리스만 영구 서명하며 개발용 디버그 APK는 업데이트 호환 대상이 아님.
 
 [프로토콜](docs/PROTOCOL.md) · [드라이버 개발 상태](driver/README.md) · [서드파티 고지](THIRD_PARTY_NOTICES.md) · [라이선스](LICENSE)
